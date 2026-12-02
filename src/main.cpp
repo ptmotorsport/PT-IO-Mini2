@@ -11,7 +11,7 @@
 // NeoPixel Configuration (raw BSP pin, not Arduino pin index)
 #define NEOPIXEL_BSP_PIN BSP_IO_PORT_04_PIN_00  // P400
 #define NEOPIXEL_COUNT 1
-constexpr uint8_t NEOPIXEL_BRIGHTNESS = 26; // ~10% of 255
+constexpr uint8_t NEOPIXEL_BRIGHTNESS = 255; // must be 255 or it won't work correctly
 
 // WS2812 timing (800 kHz) using DWT cycle counter on Cortex-M4.
 #define ARM_DEMCR (*((volatile uint32_t *)0xE000EDFCUL))
@@ -56,9 +56,9 @@ static void neopixelShowRaw(uint8_t r, uint8_t g, uint8_t b) {
   uint8_t bytes[3] = {scaleNeo(g), scaleNeo(r), scaleNeo(b)};
 
   constexpr uint32_t fCpu = 48000000UL;
-  constexpr uint32_t cyclesT0H = fCpu / 4000000UL;  // ~0.25 us
-  constexpr uint32_t cyclesT1H = fCpu / 1250000UL;  // ~0.80 us
-  constexpr uint32_t cyclesBit = fCpu / 800000UL;   // 1.25 us
+  constexpr uint32_t cyclesT0H = 12;  // 250 ns
+  constexpr uint32_t cyclesT1H = 42;  // 875 ns
+  constexpr uint32_t cyclesBit = 60;  // 1250 ns
 
   noInterrupts();
   ARM_DEMCR |= ARM_DEMCR_TRCENA;
@@ -86,7 +86,7 @@ static void neopixelShowRaw(uint8_t r, uint8_t g, uint8_t b) {
   }
 
   interrupts();
-  delayMicroseconds(60);  // Latch time
+  delayMicroseconds(350);  // Latch time
 }
 
 static void neopixelShowPacked(uint32_t color) {
@@ -597,16 +597,16 @@ static void loadConfig() {
 
 static uint32_t modeColor(uint8_t mode) {
   switch (mode) {
-    case 0: return makeNeoColor(0, 150, 0);      // Green
-    case 1: return makeNeoColor(150, 150, 0);    // Yellow
-    case 2: return makeNeoColor(150, 150, 0);    // Yellow
-    case 3: return makeNeoColor(150, 150, 0);    // Yellow
-    case 4: return makeNeoColor(80, 120, 150);   // BluishYellow
-    case 5: return makeNeoColor(80, 120, 150);   // BluishYellow
-    case 6: return makeNeoColor(150, 80, 0);     // Amber
-    case 7: return makeNeoColor(150, 0, 0);      // Red
-    case 8: return makeNeoColor(0, 0, 150);      // Blue
-    default: return makeNeoColor(150, 0, 150);   // Violet
+    case 0: return makeNeoColor(0, 15, 0);      // Green
+    case 1: return makeNeoColor(15, 15, 0);    // Yellow
+    case 2: return makeNeoColor(15, 15, 0);    // Yellow
+    case 3: return makeNeoColor(15, 15, 0);    // Yellow
+    case 4: return makeNeoColor(8, 12, 15);   // BluishYellow
+    case 5: return makeNeoColor(8, 12, 15);   // BluishYellow
+    case 6: return makeNeoColor(15, 8, 0);     // Amber
+    case 7: return makeNeoColor(15, 0, 0);      // Red
+    case 8: return makeNeoColor(0, 0, 15);      // Blue
+    default: return makeNeoColor(15, 0, 15);   // Violet
   }
 }
 
@@ -614,7 +614,7 @@ static void updateStatusLed(uint32_t nowMs) {
   bool canSilent = (lastCanRxMs == 0) ? (nowMs > config.rxTimeoutMs) : (nowMs - lastCanRxMs > config.rxTimeoutMs);
   if (canSilent) {
     bool on = ((nowMs / 250) % 2) == 0;
-    neopixelShowPacked(on ? makeNeoColor(0, 0, 150) : makeNeoColor(0, 0, 0));
+    neopixelShowPacked(on ? makeNeoColor(0, 0, 50) : makeNeoColor(0, 0, 0));
   } else {
     neopixelShowPacked(modeColor(config.canMode));
   }
