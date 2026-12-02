@@ -4,16 +4,30 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing firmware tag to release
+        required: true
+        type: string
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
     steps:
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" == v* ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -28,16 +42,22 @@ jobs:
 
       - name: Rename binary with version tag
         run: |
-          TAG="${{ github.ref_name }}"
-          cp .pio/build/uno_r4_minima/firmware.bin PT-IO-Mini2-${TAG}.bin
-          echo "BIN_NAME=PT-IO-Mini2-${TAG}.bin" >> $GITHUB_ENV
+          shopt -s nullglob
+          binaries=(.pio/build/uno_r4_minima/PT-IO-Mini2_fw*.bin)
+          if (( ${#binaries[@]} != 1 )); then
+            echo "::error::Expected exactly one firmware binary, found ${#binaries[@]}"
+            exit 1
+          fi
+          cp -- "${binaries[0]}" "PT-IO-Mini2-${RELEASE_TAG}.bin"
+          echo "BIN_NAME=PT-IO-Mini2-${RELEASE_TAG}.bin" >> "$GITHUB_ENV"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: PT-IO-Mini2 ${{ github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: PT-IO-Mini2 ${{ env.RELEASE_TAG }}
           body: |
-            ## PT-IO-Mini2 Firmware ${{ github.ref_name }}
+            ## PT-IO-Mini2 Firmware ${{ env.RELEASE_TAG }}
 
             ### Flashing instructions
             **Method 1 — Arduino IDE**
@@ -47,7 +67,7 @@ jobs:
 
             **Method 2 — command line (dfu-util)**
             ```
-            dfu-util -d 2341:0369 -a 0 --dfuse-address 0x08000000 -D PT-IO-Mini2-${{ github.ref_name }}.bin
+            dfu-util -d 2341:0369 -a 0 --dfuse-address 0x08000000 -D PT-IO-Mini2-${{ env.RELEASE_TAG }}.bin
             ```
 
             ### Modes supported
