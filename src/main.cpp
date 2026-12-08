@@ -158,7 +158,7 @@ const uint16_t DEFAULT_EIC10_BASE_ID = 718;
 const uint16_t DEFAULT_RX_TIMEOUT_MS = 2000;
 const uint16_t DEFAULT_PWM_FREQ_HZ = 300;
 const uint8_t DEFAULT_DI_DEBOUNCE_MS = 20;
-const uint8_t FW_VERSION = 0x0B;
+const uint8_t FW_VERSION = 0x0C;
 
 // Additional hardware polarity stage (e.g. external MOSFET inverter).
 // Bit=1 means invert the post-activeMask duty before writing to the pin.
@@ -261,6 +261,7 @@ TelemetrySubscription telemetrySub = {false, TELEMETRY_FORMAT_TEXT, 1000, 0};
 
 // Runtime status
 uint32_t lastCanRxMs = 0;
+uint32_t lastIo16DpoRxMs = 0;
 uint32_t lastTxMs = 0;
 uint32_t lastLedMs = 0;
 bool outputsInSafeState = false;
@@ -983,6 +984,7 @@ void applyOutputs(bool useSafeState) {
 // Pending config save flag â€” deferred so EEPROM writes never happen inside
 // the CAN drain loop (flash writes can block for ms and stall the SW PWM ISR).
 static bool pendingConfigSave = false;
+static bool pendingIo16SafeWarning = false;
 
 static void handleCanRx(const CanMsg &msg) {
   // Snapshot duty/freq/safe/active so we can detect whether outputs actually
@@ -1010,7 +1012,29 @@ static void handleCanRx(const CanMsg &msg) {
                                  pullupChanged);
 
   if (!handled) {
+    if ((config.canMode == CAN_MODE_HALTECH_IO16A || config.canMode == CAN_MODE_HALTECH_IO16B) &&
+        msg.id == (config.canMode == CAN_MODE_HALTECH_IO16A ? 0x6A9U : 0x6B1U) &&
+        msg.data_length >= 2U && (msg.data[0] >> 5) == 6U &&
+        ((msg.data[1] >> 1) & 3U) > 1U) {
+      static uint32_t lastWarningMs = 0;
+      if (lastWarningMs == 0U || millis() - lastWarningMs >= 5000U) {
+        pendingIo16SafeWarning = true;
+        lastWarningMs = millis();
+      }
+    }
     return;
+  }
+
+  bool io16Mode = config.canMode == CAN_MODE_HALTECH_IO16A || config.canMode == CAN_MODE_HALTECH_IO16B;
+  uint32_t io16Base = config.canMode == CAN_MODE_HALTECH_IO16B ? 0x6B0U : 0x6A8U;
+  if (io16Mode && msg.id == io16Base && outputsInSafeState) {
+    uint8_t commandedChannel = msg.data[0] & 0x0FU;
+    for (uint8_t i = 0; i < NUM_DIGITAL_OUT; i++) {
+      uint8_t bit = static_cast<uint8_t>(1U << i);
+      if (i != commandedChannel && (config.dutyOverrideMask & bit) == 0U) {
+        outputDuty[i] = (config.safeMask & bit) != 0U ? 255U : 0U;
+      }
+    }
   }
 
   // Snapshot the raw CAN-decoded values (pre-override-revert) for telemetry,
@@ -1047,6 +1071,14 @@ static void handleCanRx(const CanMsg &msg) {
 
   if (pullupChanged) {
     applyInputPullups();
+  }
+
+  if (io16Mode) {
+    if (msg.id != io16Base) {
+      if (changed) applyOutputs(outputsInSafeState);
+      return;
+    }
+    lastIo16DpoRxMs = millis();
   }
 
   // Only re-apply PWM when output behavior can change:
@@ -1115,26 +1147,60 @@ static void sendCanFrame(uint32_t id, const uint8_t *data, uint8_t len) {
   // but without long blocking delays that starve foreground work.
   const uint32_t txTimeoutUs = 1200UL;
   uint32_t startUs = micros();
-  bool ok = false;
+  int result;
   do {
-    ok = CAN.write(tx);
-    if (!ok) {
+    result = CAN.write(tx);
+    if (result <= 0) {
       delayMicroseconds(20);
     }
-  } while (!ok && (micros() - startUs < txTimeoutUs));
+  } while (result <= 0 && (micros() - startUs < txTimeoutUs));
 
-  if (ok) {
+  if (result > 0) {
     delayMicroseconds(150);  // one frame-time at 1Mbps; ensures mailbox is free for next send
     if (canTxCount != 0xFFFF) {
       canTxCount++;
     }
   } else {
     if (rxDebug) {
-      Serial.print("[TX FAIL 0x"); Serial.print(tx.id, HEX); Serial.println("]");
+      Serial.print("[TX FAIL 0x"); Serial.print(tx.id, HEX);
+      Serial.print(" result="); Serial.print(result); Serial.println("]");
     }
     if (canTxFail != 0xFFFF) {
       canTxFail++;
     }
+  }
+}
+
+static void sendIo16TxFrames(uint8_t groups, Io16TxSchedule &schedule) {
+  Io16InputSnapshot inputs = {};
+  readAnalogRawAll(inputs.analogRaw14);
+  for (uint8_t i = 0; i < 4; i++) {
+    if (diDebouncedState[i]) inputs.digitalInMask |= static_cast<uint8_t>(1U << i);
+    noInterrupts();
+    inputs.period[i] = diPeriodCounts[i];
+    uint32_t high = diHighCounts[i];
+    inputs.hasPeriod[i] = diHasPeriod[i];
+    interrupts();
+    inputs.timerFreq[i] = diTimerFreq[i];
+    inputs.activeCounts[i] = diActiveCounts(i, inputs.period[i], high);
+  }
+  if ((groups & IO16_TX_HIGH) != 0U) {
+    ModeTxFrame frames[4];
+    io16BuildHighFrames(config.canMode, inputs, frames);
+    for (uint8_t i = 0; i < 4; i++) sendCanFrame(frames[i].id, frames[i].data, frames[i].len);
+  }
+  if ((groups & IO16_TX_INPUT_MUX) != 0U) {
+    ModeTxFrame frame;
+    uint8_t index = schedule.muxIndex % 4U;
+    if (schedule.muxIndex < 4U) io16BuildSpiMuxFrame(config.canMode, inputs, index, frame);
+    else io16BuildAviMuxFrame(config.canMode, inputs, index, frame);
+    schedule.muxIndex = static_cast<uint8_t>((schedule.muxIndex + 1U) % 8U);
+    sendCanFrame(frame.id, frame.data, frame.len);
+  }
+  if ((groups & IO16_TX_STATUS) != 0U) {
+    ModeTxFrame frame;
+    io16BuildStatusFrame(config.canMode, FW_VERSION, frame);
+    sendCanFrame(frame.id, frame.data, frame.len);
   }
 }
 
@@ -2250,7 +2316,22 @@ void loop() {
 
   adcService();
 
-  handleSerial();
+  serviceTelemetryOutput();
+  if (!telemetryOutputPending()) {
+    if (pendingIo16SafeWarning && Serial) {
+      Serial.println("[CAN] IO16: unsupported DPO open-circuit/invalid safe state; configuration ignored");
+      pendingIo16SafeWarning = false;
+    }
+    handleSerial();
+  }
+  static uint8_t previousWatchdogMode = 0xFF;
+  if (previousWatchdogMode != config.canMode) {
+    lastIo16DpoRxMs = 0;
+    if (config.canMode == CAN_MODE_HALTECH_IO16A || config.canMode == CAN_MODE_HALTECH_IO16B) {
+      io16ResetInputConfig();
+    }
+    previousWatchdogMode = config.canMode;
+  }
   processCan();
   // Refresh now after processCan() so that time-delta checks below (safe-state
   // timeout, TX rate, LED, monitor) are never older than lastCanRxMs.  If the
@@ -2281,7 +2362,9 @@ void loop() {
 
   // CAN watchdog: put non-overridden channels into safe state on timeout
   // Serial-overridden channels remain under app control
-  if (!outputsInSafeState && (now - lastCanRxMs > config.rxTimeoutMs)) {
+  bool io16Watchdog = config.canMode == CAN_MODE_HALTECH_IO16A || config.canMode == CAN_MODE_HALTECH_IO16B;
+  uint32_t lastOutputRxMs = io16Watchdog ? lastIo16DpoRxMs : lastCanRxMs;
+  if (!outputsInSafeState && (now - lastOutputRxMs > config.rxTimeoutMs)) {
     applyOutputs(true);  // applyOutputs respects config.dutyOverrideMask
     outputsInSafeState = true;
   }
@@ -2306,7 +2389,7 @@ void loop() {
   }
 
   // Handle telemetry subscription (JSON or text monitor)
-  if (telemetrySub.enabled && (now - telemetrySub.lastSendMs >= telemetrySub.intervalMs)) {
+  if (telemetrySub.enabled && !telemetryOutputPending() && (now - telemetrySub.lastSendMs >= telemetrySub.intervalMs)) {
     telemetrySub.lastSendMs = now;
     
     if (telemetrySub.format == TELEMETRY_FORMAT_JSON) {
@@ -2330,14 +2413,24 @@ void loop() {
   }
   
   // Legacy text MONITOR command compatibility
-  if (monitorEnabled && (now - lastMonitorMs >= monitorIntervalMs)) {
+  if (monitorEnabled && !telemetryOutputPending() && (now - lastMonitorMs >= monitorIntervalMs)) {
     lastMonitorMs = now;
     if (!telemetrySub.enabled) {  // Don't double-send if JSON subscription is active
       printStatusOnce();
     }
   }
 
-  if (config.txRateHz > 0) {
+  static Io16TxSchedule io16Schedule = {};
+  static uint8_t previousTxMode = 0xFF;
+  bool io16Mode = config.canMode == CAN_MODE_HALTECH_IO16A || config.canMode == CAN_MODE_HALTECH_IO16B;
+  if (config.canMode != previousTxMode) {
+    io16ResetTxSchedule(io16Schedule, micros());
+    previousTxMode = config.canMode;
+  }
+  if (io16Mode) {
+    uint8_t groups = io16DueTxGroups(io16Schedule, micros());
+    if (groups != 0U) sendIo16TxFrames(groups, io16Schedule);
+  } else if (config.txRateHz > 0) {
     uint32_t intervalMs = 1000UL / config.txRateHz;
     if (now - lastTxMs >= intervalMs) {
       lastTxMs = now;

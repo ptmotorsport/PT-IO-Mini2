@@ -38,6 +38,55 @@ Rev 2 PCB will use the bare RA4M1 chip — see `PINOUT.md` for the new pinout.
 
 ## Version History
 
+### v0.1.2 (December 2026)
+**Haltech IO16 A/B protocol timing and decoding**
+
+- Rebuilt IO16 A/B modes against Haltech Multiplexed CAN Protocol v2.0,
+  replacing the single configurable TX cycle with independent schedules:
+  - Four high-priority AVI/SPI frames at 100 Hz, including the previously
+    missing SPI state/voltage and quarter-Hz frequency frames.
+  - Four SPI and four AVI multiplexed messages at 20 Hz per input.
+  - Device status, including Mini2 firmware version, at 2 Hz.
+  - Fixed A/B CAN IDs and protocol rates, independent of the configured
+    `txRate`, with fresh input capture data and bounded timing recovery.
+- Corrected DPO mux type to 6, duty/frequency byte offsets, and IO16 B receive
+  addresses. Output commands update the shared PWM frequency for their pair.
+- Added SPI pull-up configuration and received AVI switch thresholds with
+  hysteresis. AVI threshold state resets when changing modes.
+- In IO16 modes, only valid DPO control messages refresh the output watchdog;
+  unrelated CAN traffic and input configuration no longer keep outputs active.
+  After a timeout, outputs without a fresh command remain at their safe duties
+  when the first new output command arrives.
+- Fixed silent CAN frame loss: negative Arduino_CAN driver return codes were
+  being treated as success. Retries and transmit/error counters now correctly
+  distinguish successful writes from failures.
+- Fixed USB telemetry contention that reduced CAN rates while the app was
+  connected. IO16 JSON telemetry is buffered and sent in bounded USB chunks,
+  preserving complete JSON messages while allowing the CAN scheduler to run.
+- Added host-side tests for A/B addresses, payload encoding, output decoding,
+  AVI thresholds, scheduler rates, timer rollover and bounded catch-up.
+- Updated protocol documentation and desktop app hints to explain fixed IO16
+  rates and remaining hardware/emulation limits.
+- Firmware version bumped to `v0.1.2` (`FW_VERSION = 0x0C`).
+
+**Validation (8-9 December 2026)**
+
+- Built and flashed the Mini2 on the isolated bench with a Haltech iC-7 and
+  PCAN-USB. PCAN captures verified approximately 100 Hz high-priority frames,
+  20 Hz per multiplexed input and 2 Hz status in both IO16 A and B modes.
+- Repeated rate measurements with 10 Hz USB JSON telemetry active; rates
+  remained near their targets, JSON remained valid and no transmit failures
+  were reported. Some scheduling jitter remains under USB/command load.
+- Verified A/B output-command decoding, shared PWM frequency, watchdog
+  timeout despite other CAN traffic, and recovery without restoring stale
+  duties on uncommanded outputs.
+- NSP displayed IO16 Box A as Connected with the updated firmware. User
+  confirmed the integration test was successful on 9 December 2026.
+- Firmware and host tests passed; the desktop app built with existing warnings.
+- Remaining limits: device-wide rather than per-output watchdog, no emulated
+  diagnostic sensor values or ID swapping, and unsupported open-circuit safe
+  state/hardware functions. See [PROTOCOL.md](PROTOCOL.md) for details.
+
 ### v0.1.1 (October 2026)
 **Emtron AV9-16 from DI1-8**
 

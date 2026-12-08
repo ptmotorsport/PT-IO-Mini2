@@ -42,6 +42,34 @@ struct Mode0Status {
   uint32_t nowMs;
 };
 
+struct Io16InputSnapshot {
+  uint16_t analogRaw14[8];
+  uint8_t digitalInMask;
+  uint32_t timerFreq[4];
+  uint32_t period[4];
+  uint32_t activeCounts[4];
+  bool hasPeriod[4];
+};
+
+struct Io16TxSchedule {
+  uint32_t highUs;
+  uint32_t inputUs;
+  uint32_t statusUs;
+  uint8_t muxIndex;
+};
+
+void io16ResetTxSchedule(Io16TxSchedule &schedule, uint32_t nowUs);
+void io16ResetInputConfig();
+uint8_t io16DueTxGroups(Io16TxSchedule &schedule, uint32_t nowUs);
+constexpr uint8_t IO16_TX_HIGH = 1U;
+constexpr uint8_t IO16_TX_INPUT_MUX = 2U;
+constexpr uint8_t IO16_TX_STATUS = 4U;
+
+void io16BuildHighFrames(uint8_t mode, const Io16InputSnapshot &inputs, ModeTxFrame frames[4]);
+void io16BuildSpiMuxFrame(uint8_t mode, const Io16InputSnapshot &inputs, uint8_t index, ModeTxFrame &frame);
+void io16BuildAviMuxFrame(uint8_t mode, const Io16InputSnapshot &inputs, uint8_t index, ModeTxFrame &frame);
+void io16BuildStatusFrame(uint8_t mode, uint8_t fwVersion, ModeTxFrame &frame);
+
 uint16_t mode0ScaleAnalogTo12Bit(uint16_t analogRaw14);
 
 bool mode0HandleRx(const CanMsg &msg,

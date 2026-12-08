@@ -103,6 +103,8 @@ void sendJsonError(const char* msg);
 
 // Send JSON telemetry frame
 void sendJsonTelemetry(const DeviceState& state);
+bool telemetryOutputPending();
+void serviceTelemetryOutput();
 
 // Handle JSON command from GUI
 // Returns result indicating success/failure

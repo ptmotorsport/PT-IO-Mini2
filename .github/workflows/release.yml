@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - '[0-9]*'
   workflow_dispatch:
     inputs:
       tag:
@@ -22,12 +23,22 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
-          [[ "$RELEASE_TAG" == v* ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
+          [[ "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - name: Read release notes from tag
+        id: release_notes
+        run: |
+          delimiter="NOTES_$(openssl rand -hex 16)"
+          {
+            echo "notes<<$delimiter"
+            git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -58,6 +69,8 @@ jobs:
           name: PT-IO-Mini2 ${{ env.RELEASE_TAG }}
           body: |
             ## PT-IO-Mini2 Firmware ${{ env.RELEASE_TAG }}
+
+            ${{ steps.release_notes.outputs.notes }}
 
             ### Flashing instructions
             **Method 1 — Arduino IDE**

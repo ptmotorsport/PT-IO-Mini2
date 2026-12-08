@@ -33,6 +33,30 @@ extern uint8_t getDiDebounceMs();
 extern void setDiDebounceMs(uint8_t ms);
 extern void applyOverrideDefaultsForMode(Config &cfg);
 
+static char telemetryOutput[3072];
+static size_t telemetryOutputLength = 0;
+static size_t telemetryOutputOffset = 0;
+
+bool telemetryOutputPending() {
+  return telemetryOutputOffset < telemetryOutputLength;
+}
+
+void serviceTelemetryOutput() {
+  if (!telemetryOutputPending()) return;
+  if (!Serial) {
+    telemetryOutputLength = 0;
+    telemetryOutputOffset = 0;
+    return;
+  }
+  int available = Serial.availableForWrite();
+  if (available <= 0) return;
+  size_t count = telemetryOutputLength - telemetryOutputOffset;
+  if (count > static_cast<size_t>(available)) count = static_cast<size_t>(available);
+  if (count > 64U) count = 64U;
+  telemetryOutputOffset += Serial.write(
+      reinterpret_cast<const uint8_t *>(telemetryOutput + telemetryOutputOffset), count);
+}
+
 // Send JSON hello message on connect
 void sendJsonHello(uint8_t fwVersion, uint8_t canMode) {
   StaticJsonDocument<JSON_HELLO_DOC_SIZE> doc;
@@ -183,8 +207,19 @@ void sendJsonTelemetry(const DeviceState& state) {
   can["safeOverrideMask"] = state.safeOverrideMask;
   can["activeOverrideMask"] = state.activeOverrideMask;
   
-  serializeJson(doc, Serial);
-  Serial.println();
+  if (state.canMode == CAN_MODE_HALTECH_IO16A || state.canMode == CAN_MODE_HALTECH_IO16B) {
+    size_t length = measureJson(doc);
+    if (length + 1U > sizeof(telemetryOutput)) {
+      sendJsonError("Telemetry output exceeds buffer");
+      return;
+    }
+    telemetryOutputOffset = 0;
+    telemetryOutputLength = serializeJson(doc, telemetryOutput, sizeof(telemetryOutput));
+    telemetryOutput[telemetryOutputLength++] = '\n';
+  } else {
+    serializeJson(doc, Serial);
+    Serial.println();
+  }
 }
 
 // Send JSON config

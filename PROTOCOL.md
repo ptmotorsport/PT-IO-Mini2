@@ -307,7 +307,7 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 - `canSpeed`: CAN bus speed in kbps
 - `txBaseId`: CAN TX base ID (11-bit)
 - `rxBaseId`: CAN RX base ID (11-bit)
-- `txRate`: CAN TX frame rate in Hz
+- `txRate`: Configured CAN TX cycle rate in Hz; IO16 modes use fixed protocol rates instead
 - `rxTimeout`: CAN RX timeout in ms (triggers safe state)
 - `canMode`: CAN mode ID (0-15)
 - `safeMask`: Bitmask of safe state levels (bit=1 → HIGH in safe mode)
@@ -348,9 +348,46 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 - `canSpeed`: CAN speed in kbps (125, 250, 500, or 1000)
 - `txBaseId`: CAN TX base ID (0x000-0x7FF)
 - `rxBaseId`: CAN RX base ID (0x000-0x7FF)
-- `txRate`: TX frame rate in Hz (>0)
+- `txRate`: TX cycle rate in Hz (>0); ignored in IO16 A/B modes
 - `rxTimeout`: RX timeout in ms (>=100)
 - `canMode`: CAN mode (0-15)
+
+**Haltech IO16 A/B (modes 4/5):** Set CAN speed to 1000 kbps. These modes use
+fixed rates regardless of `txRate`: the four high-priority AVI/SPI frames run
+at 100 Hz, each of the four SPI and four AVI multiplexed messages at 20 Hz, and the device
+status at 2 Hz. IDs are fixed by the selected A/B mode; the configured base
+IDs do not change them. The firmware uses DI1-4 as SPI1-4 and AV1-8 as AVI1-8.
+The IO16 specification marks AVI7-8 as dash-only; their transmission here is
+retained for Mini2 compatibility.
+
+The SPI inputs are digital: their reported voltage is synthesized as 0 or
+5000 mV, not measured. SPI pull-up requests control the MCU's digital input
+pull-ups, which are not equivalent to Haltech's specified external pull-ups.
+AVI switch thresholds received over CAN are applied in RAM until reset or a
+mode change and are refreshed when the ECU/dash resends them. AVI pull-ups, SPI analogue
+thresholds, edge selection and glitch filtering are not implemented.
+
+DPO1-6 use the documented multiplexed control and configuration messages.
+PWM frequency is shared by each pair of Mini2 outputs. In IO16 mode the
+output watchdog is refreshed by valid DPO control messages, not unrelated CAN
+traffic; it is a single device-wide watchdog, not a per-output timeout.
+Following a watchdog timeout, outputs without a fresh command remain at their
+configured safe duties when the first new DPO command arrives.
+Open-circuit safe state and DPO pull-up settings are not implemented. An
+open-circuit or invalid safe-state request is ignored and reported on serial;
+configure an active or inactive safe state instead. Mini2 DPO7-8 are not
+mapped in IO16 mode.
+
+The status message identifies the Mini2 firmware; it does not claim to be a
+specific Haltech firmware version. Diagnostic rail voltages, temperatures,
+serial number and CAN ID swap/reset are not emulated. No fabricated diagnostic
+sensor values are sent. Compatibility with every NSP device check has not
+been established.
+
+In IO16 modes, JSON telemetry is buffered and sent in bounded USB chunks.
+Brief scheduling delays can still cause jitter and bounded catch-up traffic;
+the specified rates are targets, not a hard real-time guarantee under heavy
+USB, CAN or debug load.
 
 **Response:**
 ```json

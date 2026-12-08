@@ -27,14 +27,13 @@ static uint8_t clampU8(uint32_t value) {
   return static_cast<uint8_t>(value > 255UL ? 255UL : value);
 }
 
-static constexpr uint32_t HALTECH_DPO_CONTROL_ID = 0x6A8;
-static constexpr uint32_t HALTECH_DPO_CONFIG_ID = 0x6A9;
 static constexpr uint32_t HALTECH_AVI_STATUS_ID_1 = 0x330;
 static constexpr uint32_t HALTECH_AVI_STATUS_ID_2 = 0x331;
 static constexpr uint32_t HALTECH_SPI_STATUS_ID_1 = 0x332;
 static constexpr uint32_t HALTECH_SPI_STATUS_ID_2 = 0x333;
-static constexpr uint8_t HALTECH_MUX_ID_DPO = 2;
+static constexpr uint8_t HALTECH_MUX_ID_DPO = 6;
 static constexpr uint8_t HALTECH_MUX_ID_SPI = 3;
+static constexpr uint8_t HALTECH_MUX_ID_AVI = 4;
 static constexpr uint8_t HALTECH_MUX_ID_DPI = 5;
 static constexpr uint32_t HALTECH_IO16_BASE_ID_A = 0x6A8;
 static constexpr uint32_t HALTECH_IO16_BASE_ID_B = 0x6B0;
@@ -62,14 +61,6 @@ struct Io12TxState {
   bool mode3Toggle;
 };
 
-struct Io16TxState {
-  uint8_t digitalInMask;
-  uint16_t spiFreqHz[4];
-  uint16_t spiDutyTenths[4];
-  uint8_t diCallIndex;
-  uint8_t currentSpiIndex;
-};
-
 struct MotecE888TxState {
   uint8_t currentMuxIndex;
   uint8_t digitalInMask;
@@ -77,8 +68,18 @@ struct MotecE888TxState {
 };
 
 static Io12TxState io12TxState = {0, 0, 0, false};
-static Io16TxState io16TxState = {0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0};
+static uint16_t io16AviOnMv[8] = {100, 100, 100, 100, 100, 100, 100, 100};
+static uint16_t io16AviOffMv[8] = {100, 100, 100, 100, 100, 100, 100, 100};
+static uint8_t io16AviState = 0;
 static MotecE888TxState motecE888TxState = {0, 0, {0, 0, 0, 0}};
+
+void io16ResetInputConfig() {
+  for (uint8_t i = 0; i < 8U; i++) {
+    io16AviOnMv[i] = 100U;
+    io16AviOffMv[i] = 100U;
+  }
+  io16AviState = 0;
+}
 
 static bool isHaltechIo16Mode(uint8_t mode) {
   return mode == CAN_MODE_HALTECH_IO16A ||
@@ -273,16 +274,6 @@ static uint8_t mapDuty1000To255(uint16_t dutyRaw1000) {
   return static_cast<uint8_t>((static_cast<uint32_t>(dutyRaw1000) * 255UL + 500UL) / 1000UL);
 }
 
-static uint16_t haltechRawPeriodToHz(uint16_t rawPeriod) {
-  if (rawPeriod == 0U) {
-    return 0U;
-  }
-
-  // Haltech IO16 mode uses direct Hz for output PWM control.
-  // The raw period value is already in Hz, so use it directly.
-  return rawPeriod;
-}
-
 // Calculate frequency in Hz for IO16 SPI
 static uint16_t io16CalcFreqHz(uint32_t timerFreqHz,
                                uint32_t periodCounts,
@@ -290,8 +281,8 @@ static uint16_t io16CalcFreqHz(uint32_t timerFreqHz,
   if (!hasPeriod || timerFreqHz == 0U || periodCounts == 0U) {
     return 0U;
   }
-  uint32_t hz = (timerFreqHz + (periodCounts / 2U)) / periodCounts;
-  return clampU16(hz);
+  uint64_t hz = (static_cast<uint64_t>(timerFreqHz) + periodCounts / 2U) / periodCounts;
+  return static_cast<uint16_t>(hz > 65535ULL ? 65535ULL : hz);
 }
 
 // Calculate duty cycle in 0.1% units (1000 = 100.0%) for IO16 SPI
@@ -302,7 +293,7 @@ static uint16_t io16CalcDutyTenths(uint32_t periodCounts,
     return 0U;
   }
   // Calculate duty as percentage * 10
-  uint32_t dutyTenths = (highCounts * 1000UL) / periodCounts;
+  uint32_t dutyTenths = static_cast<uint32_t>((static_cast<uint64_t>(highCounts) * 1000ULL) / periodCounts);
   if (dutyTenths > 1000UL) {
     dutyTenths = 1000UL;
   }
@@ -721,10 +712,10 @@ static bool haltechIo16HandleRx(uint8_t mode,
                             bool &pullupChanged) {
   maskChanged = false;
   pullupChanged = false;
-  (void)mode;
+  uint32_t baseId = (mode == CAN_MODE_HALTECH_IO16B) ? HALTECH_IO16_BASE_ID_B : HALTECH_IO16_BASE_ID_A;
 
-  if (msg.id == HALTECH_DPO_CONTROL_ID) {
-    if (msg.data_length < 5) {
+  if (msg.id == baseId) {
+    if (msg.data_length < 6) {
       return false;
     }
 
@@ -734,9 +725,8 @@ static bool haltechIo16HandleRx(uint8_t mode,
       return false;
     }
 
-    uint16_t dutyRaw = static_cast<uint16_t>((msg.data[1] << 8) | msg.data[2]);
-    uint16_t periodRaw = static_cast<uint16_t>((msg.data[3] << 8) | msg.data[4]);
-    uint16_t hz = haltechRawPeriodToHz(periodRaw);
+    uint16_t dutyRaw = static_cast<uint16_t>((msg.data[2] << 8) | msg.data[3]);
+    uint16_t hz = static_cast<uint16_t>((msg.data[4] << 8) | msg.data[5]);
     if (hz == 0U) {
       hz = defaultPwmFreqHz;
     }
@@ -745,34 +735,28 @@ static bool haltechIo16HandleRx(uint8_t mode,
     uint8_t idx = muxIndex;
     if (idx < 8) {
       outputDuty[idx] = duty255;
-      if (hz != 0U) {
-        outputFreq[idx] = hz;
-      } else if (outputFreq[idx] == 0U) {
-        outputFreq[idx] = defaultPwmFreqHz;
-      }
+      outputFreq[idx & ~1U] = hz;
+      outputFreq[idx | 1U] = hz;
     }
     return true;
   }
 
-  if (msg.id == HALTECH_DPO_CONFIG_ID) {
+  if (msg.id == baseId + 1U) {
     if (msg.data_length < 2) {
       return false;
     }
 
     uint8_t muxId = static_cast<uint8_t>((msg.data[0] >> 5) & 0x07);
     uint8_t muxIndex = static_cast<uint8_t>(msg.data[0] & 0x0F);
-    if (muxId != HALTECH_MUX_ID_DPO || muxIndex >= 6) {
-      return false;
-    }
-
-    uint8_t safeRaw = static_cast<uint8_t>((msg.data[1] >> 1) & 0x03);
-    bool safeOn = (safeRaw == 1U) || (safeRaw == 2U);
-    bool activeHigh = (msg.data[1] & 0x01U) != 0;
-
-    auto applyFlags = [&](uint8_t channel) {
-      if (channel >= 8) {
-        return;
+    if (muxId == HALTECH_MUX_ID_DPO && muxIndex < 6) {
+      uint8_t safeRaw = static_cast<uint8_t>((msg.data[1] >> 1) & 0x03);
+      // The hardware/configuration model only represents active and inactive.
+      if (safeRaw > 1U) {
+        return false;
       }
+      bool safeOn = safeRaw == 1U;
+      bool activeHigh = (msg.data[1] & 0x01U) != 0;
+      uint8_t channel = muxIndex;
       uint8_t mask = static_cast<uint8_t>(1U << channel);
       uint8_t newSafe = static_cast<uint8_t>((safeMask & ~mask) | (safeOn ? mask : 0U));
       uint8_t newActive = static_cast<uint8_t>((activeMask & ~mask) | (activeHigh ? mask : 0U));
@@ -781,23 +765,19 @@ static bool haltechIo16HandleRx(uint8_t mode,
       }
       safeMask = newSafe;
       activeMask = newActive;
-    };
-
-    applyFlags(muxIndex);
-
-    return true;
-  }
-
-  // Handle DPI (Digital Input Pull-up) messages on Base ID + 1
-  uint32_t baseId = (mode == CAN_MODE_HALTECH_IO16B) ? HALTECH_IO16_BASE_ID_B : HALTECH_IO16_BASE_ID_A;
-  if (msg.id == (baseId + 1U)) {
-    if (msg.data_length < 2) {
-      return false;
+      return true;
     }
 
-    uint8_t muxId = static_cast<uint8_t>((msg.data[0] >> 5) & 0x07);
-    uint8_t muxIndex = static_cast<uint8_t>(msg.data[0] & 0x0F);
-    if (muxId != HALTECH_MUX_ID_DPI || muxIndex >= 4) {
+    if (muxId == HALTECH_MUX_ID_AVI && muxIndex < 8U) {
+      if (msg.data_length < 6U) {
+        return false;
+      }
+      io16AviOnMv[muxIndex] = static_cast<uint16_t>((msg.data[2] << 8) | msg.data[3]);
+      io16AviOffMv[muxIndex] = static_cast<uint16_t>((msg.data[4] << 8) | msg.data[5]);
+      return true;
+    }
+
+    if ((muxId != HALTECH_MUX_ID_SPI && muxId != HALTECH_MUX_ID_DPI) || muxIndex >= 4) {
       return false;
     }
 
@@ -820,6 +800,20 @@ static bool haltechIo16HandleRx(uint8_t mode,
   return false;
 }
 
+static bool io16AviSwitchState(uint8_t index, uint16_t mv) {
+  uint8_t mask = static_cast<uint8_t>(1U << index);
+  bool state = (io16AviState & mask) != 0;
+  if (io16AviOnMv[index] < io16AviOffMv[index]) {
+    if (mv <= io16AviOnMv[index]) state = true;
+    else if (mv >= io16AviOffMv[index]) state = false;
+  } else {
+    if (mv > io16AviOnMv[index]) state = true;
+    else if (mv <= io16AviOffMv[index]) state = false;
+  }
+  io16AviState = static_cast<uint8_t>((io16AviState & ~mask) | (state ? mask : 0U));
+  return state;
+}
+
 static void haltechIo16BuildTxAnalogFrames(uint8_t mode,
                                            const uint16_t analogRaw14[8],
                                            ModeTxFrame &frame0,
@@ -836,14 +830,13 @@ static void haltechIo16BuildTxAnalogFrames(uint8_t mode,
 
   for (int i = 0; i < 4; i++) {
     uint16_t mv = scaleAnalog14ToMv5000(analogRaw14[i]);
-    bool state = mv > 100U;
-    packHaltechStateAndMv(mv, state, frame0.data[i * 2], frame0.data[i * 2 + 1]);
+    packHaltechStateAndMv(mv, io16AviSwitchState(i, mv), frame0.data[i * 2], frame0.data[i * 2 + 1]);
   }
 
   for (int i = 0; i < 4; i++) {
-    uint16_t mv = scaleAnalog14ToMv5000(analogRaw14[i + 4]);
-    bool state = mv > 100U;
-    packHaltechStateAndMv(mv, state, frame1.data[i * 2], frame1.data[i * 2 + 1]);
+    uint8_t index = static_cast<uint8_t>(i + 4);
+    uint16_t mv = scaleAnalog14ToMv5000(analogRaw14[index]);
+    packHaltechStateAndMv(mv, io16AviSwitchState(index, mv), frame1.data[i * 2], frame1.data[i * 2 + 1]);
   }
 }
 
@@ -894,6 +887,86 @@ static void haltechIo16BuildTxSpiMuxFrame(uint8_t mode,
   // Bytes 6-7: Frequency in Hz
   frame.data[6] = static_cast<uint8_t>((freqHz >> 8) & 0xFFU);
   frame.data[7] = static_cast<uint8_t>(freqHz & 0xFFU);
+}
+
+static bool io16TimerDue(uint32_t &lastUs, uint32_t nowUs, uint32_t periodUs) {
+  uint32_t elapsed = nowUs - lastUs;
+  if (elapsed < periodUs) return false;
+  lastUs = (elapsed >= periodUs * 4U) ? nowUs : lastUs + periodUs;
+  return true;
+}
+
+void io16ResetTxSchedule(Io16TxSchedule &schedule, uint32_t nowUs) {
+  schedule.highUs = nowUs;
+  schedule.inputUs = nowUs;
+  schedule.statusUs = nowUs;
+  schedule.muxIndex = 0;
+}
+
+uint8_t io16DueTxGroups(Io16TxSchedule &schedule, uint32_t nowUs) {
+  uint8_t groups = 0;
+  if (io16TimerDue(schedule.highUs, nowUs, 10000U)) groups |= IO16_TX_HIGH;
+  if (io16TimerDue(schedule.inputUs, nowUs, 6250U)) groups |= IO16_TX_INPUT_MUX;
+  if (io16TimerDue(schedule.statusUs, nowUs, 500000U)) groups |= IO16_TX_STATUS;
+  return groups;
+}
+
+void io16BuildHighFrames(uint8_t mode, const Io16InputSnapshot &inputs, ModeTxFrame frames[4]) {
+  haltechIo16BuildTxAnalogFrames(mode, inputs.analogRaw14, frames[0], frames[1]);
+  uint32_t shift = io16IdShiftForMode(mode);
+  frames[2].id = HALTECH_SPI_STATUS_ID_1 + shift;
+  frames[2].len = 8;
+  frames[3].id = HALTECH_SPI_STATUS_ID_2 + shift;
+  frames[3].len = 8;
+  for (uint8_t i = 0; i < 4; i++) {
+    bool pinHigh = ((inputs.digitalInMask >> i) & 1U) != 0U;
+    packHaltechStateAndMv(pinHigh ? 5000U : 0U, !pinHigh,
+                          frames[2].data[i * 2U], frames[2].data[i * 2U + 1U]);
+    uint16_t quarterHz = 0;
+    if (inputs.hasPeriod[i] && inputs.timerFreq[i] != 0U && inputs.period[i] != 0U) {
+      uint64_t raw = (static_cast<uint64_t>(inputs.timerFreq[i]) * 4ULL + inputs.period[i] / 2U) / inputs.period[i];
+      quarterHz = static_cast<uint16_t>(raw > 65535ULL ? 65535ULL : raw);
+    }
+    frames[3].data[i * 2U] = static_cast<uint8_t>(quarterHz >> 8);
+    frames[3].data[i * 2U + 1U] = static_cast<uint8_t>(quarterHz);
+  }
+}
+
+void io16BuildSpiMuxFrame(uint8_t mode, const Io16InputSnapshot &inputs, uint8_t index, ModeTxFrame &frame) {
+  if (index >= 4U) {
+    frame.id = 0;
+    frame.len = 0;
+    return;
+  }
+  haltechIo16BuildTxSpiMuxFrame(mode, index, inputs.digitalInMask,
+                               io16CalcFreqHz(inputs.timerFreq[index], inputs.period[index], inputs.hasPeriod[index]),
+                               io16CalcDutyTenths(inputs.period[index], inputs.activeCounts[index], inputs.hasPeriod[index]),
+                               frame);
+}
+
+void io16BuildAviMuxFrame(uint8_t mode, const Io16InputSnapshot &inputs, uint8_t index, ModeTxFrame &frame) {
+  if (index >= 4U) {
+    frame.id = 0;
+    frame.len = 0;
+    return;
+  }
+  frame.id = (mode == CAN_MODE_HALTECH_IO16B ? HALTECH_IO16_BASE_ID_B : HALTECH_IO16_BASE_ID_A) + 3U;
+  frame.len = 8;
+  memset(frame.data, 0, sizeof(frame.data));
+  frame.data[0] = static_cast<uint8_t>((HALTECH_MUX_ID_AVI << 5) | index);
+  uint16_t mv = scaleAnalog14ToMv5000(inputs.analogRaw14[index]);
+  frame.data[1] = io16AviSwitchState(index, mv) ? 1U : 0U;
+  frame.data[2] = static_cast<uint8_t>(mv >> 8);
+  frame.data[3] = static_cast<uint8_t>(mv);
+}
+
+void io16BuildStatusFrame(uint8_t mode, uint8_t fwVersion, ModeTxFrame &frame) {
+  frame.id = (mode == CAN_MODE_HALTECH_IO16B ? HALTECH_IO16_BASE_ID_B : HALTECH_IO16_BASE_ID_A) + 5U;
+  frame.len = 8;
+  memset(frame.data, 0, sizeof(frame.data));
+  frame.data[0] = 0x10U;
+  frame.data[2] = static_cast<uint8_t>(fwVersion / 10U);
+  frame.data[3] = static_cast<uint8_t>(fwVersion % 10U);
 }
 
 static bool haltechIo12HandleRx(uint8_t mode,
@@ -1537,23 +1610,9 @@ void canModeBuildTxStateFrame(uint8_t mode,
   }
 
   if (isHaltechIo16Mode(mode)) {
-    // State frame is called BEFORE DiPair frames, so we can't use fresh data here.
-    // However, we can use data from the PREVIOUS TX cycle which is still valid.
-    // Just save the digital input mask and don't reinitialize the data arrays.
-    io16TxState.digitalInMask = digitalInMask;
-    io16TxState.diCallIndex = 0;
-    
-    // Send multiplexed frame for current SPI using data from previous cycle
-    uint8_t spiIndex = io16TxState.currentSpiIndex;
-    haltechIo16BuildTxSpiMuxFrame(mode, 
-                                   spiIndex,
-                                   digitalInMask,
-                                   io16TxState.spiFreqHz[spiIndex],
-                                   io16TxState.spiDutyTenths[spiIndex],
-                                   frame);
-    
-    // Advance to next SPI
-    io16TxState.currentSpiIndex = (io16TxState.currentSpiIndex + 1U) % 4U;
+    frame.id = 0;
+    frame.len = 0;
+    memset(frame.data, 0, sizeof(frame.data));
     return;
   }
 
@@ -1669,18 +1728,6 @@ void canModeBuildTxDiPairFrame(uint8_t mode,
   }
 
   if (isHaltechIo16Mode(mode)) {
-    uint8_t baseIndex = static_cast<uint8_t>(io16TxState.diCallIndex * 2U);
-    if (baseIndex < 4U) {
-      // Store frequency in Hz
-      io16TxState.spiFreqHz[baseIndex] = io16CalcFreqHz(timerFreq0, period0, hasPeriod0);
-      io16TxState.spiFreqHz[baseIndex + 1U] = io16CalcFreqHz(timerFreq1, period1, hasPeriod1);
-      
-      // Store duty cycle in 0.1% units (1000 = 100.0%)
-      io16TxState.spiDutyTenths[baseIndex] = io16CalcDutyTenths(period0, high0, hasPeriod0);
-      io16TxState.spiDutyTenths[baseIndex + 1U] = io16CalcDutyTenths(period1, high1, hasPeriod1);
-    }
-    io16TxState.diCallIndex = static_cast<uint8_t>(io16TxState.diCallIndex + 1U);
-
     frame.id = 0;
     frame.len = 0;
     memset(frame.data, 0, sizeof(frame.data));
@@ -1809,17 +1856,9 @@ void canModeBuildTxStatusFrame(uint8_t mode,
   }
 
   if (isHaltechIo16Mode(mode)) {
-    // Send multiplexed frame for next SPI (cycle through 0-3)
-    uint8_t spiIndex = io16TxState.currentSpiIndex;
-    haltechIo16BuildTxSpiMuxFrame(mode,
-                                   spiIndex,
-                                   io16TxState.digitalInMask,
-                                   io16TxState.spiFreqHz[spiIndex],
-                                   io16TxState.spiDutyTenths[spiIndex],
-                                   frame);
-    
-    // Advance to next SPI for next status frame call
-    io16TxState.currentSpiIndex = (io16TxState.currentSpiIndex + 1U) % 4U;
+    frame.id = 0;
+    frame.len = 0;
+    memset(frame.data, 0, sizeof(frame.data));
     return;
   }
 
