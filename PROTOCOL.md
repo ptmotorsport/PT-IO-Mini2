@@ -173,24 +173,29 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 
 **Request:**
 ```json
-{"cmd":"setOutputFreq", "ch":5, "freq":1000}
+{"cmd":"setOutputFreq", "ch":5, "freq":33}
 ```
 
 **Parameters:**
 - `ch`: Output channel (1-8)
-- `freq`: Frequency in Hz (>0)
+- `freq`: Whole Hz (1–20,000). Invalid values, including zero, are rejected without changing the setting. Use duty for on/off.
 
 **Response:**
 ```json
 {"type":"response", "status":"ok"}
 ```
 
-**Note:** Outputs are paired (DPO1-2, DPO3-4, DPO5-6, DPO7-8). Both channels in a pair share the same frequency. Setting frequency for one channel updates both.
+**Note:** DPO1/2, 3/4, 5/6 and 7/8 each share one GPT period and frequency lock. Setting Hz or the frequency lock on either channel updates both. Updated firmware advertises `pairedFrequencyLock` in `hello.capabilities`.
 
 **Side effects:**
-- Saves to EEPROM
+- Saves the requested setting to EEPROM; all valid values, including 33 Hz, survive a restart
 - Applies frequency change immediately
-- May adjust GPT prescaler to maintain resolution
+- Does not enable the frequency lock; set `setOverride` with `param: "freq"` to keep the saved value instead of ECU frequency requests
+
+For CAN, nonzero requests use the same rated range. Values above 20,000 Hz
+are limited to 20,000 Hz. PT Default 1 and IO12 keep the frequency for a zero
+frequency/period field; IO16 and E888 retain their 300 Hz fallback for zero.
+IO12 converts its 10 µs period steps to whole Hz. CAN commands do not save Hz.
 
 ---
 
@@ -307,14 +312,16 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 - `canSpeed`: CAN bus speed in kbps
 - `txBaseId`: CAN TX base ID (11-bit)
 - `rxBaseId`: CAN RX base ID (11-bit)
-- `txRate`: Configured CAN TX cycle rate in Hz; IO16 modes use fixed protocol rates instead
+- `txRate`: Configured CAN TX cycle rate in Hz; IO16 and keypad modes use fixed protocol rates instead
 - `rxTimeout`: CAN RX timeout in ms (triggers safe state)
 - `canMode`: CAN mode ID (0-15)
 - `safeMask`: Bitmask of safe state levels (bit=1 → HIGH in safe mode)
 - `activeMask`: Bitmask of active polarity (bit=1 → active-HIGH)
 - `inputPullupMask`: Bitmask of input pullups (bit=1 → pullup enabled)
 - `diDebounceMs`: Digital input debounce time in ms (0-100)
-- `outFreq`: Array of 8 output frequencies (Hz), pairs share values
+- `outFreq`: Array of 8 saved output frequencies (Hz), pairs share values; use telemetry for live Hz
+- `outFreqFallbackMask`: Optional bitmask (bit 0 = DPO1). An affected saved frequency was outside 1–20,000 Hz at boot and the firmware used 300 Hz. Setting a valid Hz for the pair clears its bits.
+- `keypad`: Keypad settings object (`style` and `routes`); absent on older firmware
 
 ---
 
@@ -399,6 +406,109 @@ USB, CAN or debug load.
 **Errors:**
 - Invalid CAN speed → `{"type":"error", "msg":"CAN speed must be 125, 250, 500, or 1000"}`
 - Invalid CAN ID → `{"type":"error", "msg":"CAN ID must be 0x000-0x7FF"}`
+
+---
+
+### Set Keypad Configuration
+
+Select CAN mode 9 (Haltech CAN Keypad) or 10 (Blink Marine) before sending:
+
+```json
+{"cmd":"setKeypadConfig","style":0,"haltechProfile":0,"routes":[1,-2,0,0,0,0,0,0],"lighting":2,"triggerHighMask":2}
+```
+
+`style` is `0` for CANopen or `1` for Motorsport (CANLite) and affects only mode 10.
+Optional `blinkNodeId` is a decimal integer accepted only in mode 10. Use 1–127
+for CANopen or 0–31 for CANLite. Omission keeps the saved node; a style change
+must leave a valid node or provide a new one. `getConfig.keypad` reports it on
+supporting firmware. Older keypad EEPROM records keep their other settings
+and use node 21 (`0x15`) if they did not have a node ID. Changing node or style
+via USB resets Blink's CAN state and clears ECU LED overrides, not the saved
+assignments.
+
+`blinkBrightness` and `blinkStartupBrightness` are optional integers from
+0–63 in mode 10, and are reported by `getConfig.keypad`. The former changes
+only the live indicator level; the latter saves only the startup level.
+The last valid USB or CAN write applied to each setting wins. Omitting a
+field leaves its current value intact. Telemetry reports `can.speed` (kbit/s)
+and, in mode 10, `can.blinkNodeId`, `can.blinkBrightness`, and
+`can.blinkStartupBrightness` for live readback.
+
+Blink uses `0x180 + node` for CANopen buttons and `0x700 + node` for boot-up and
+heartbeat. CANLite adds `0x1A0 + node` and `0x1C0 + node` for the other buttons.
+The receiver must send NMT Start on ID `0x000` with `01 <node>` or `01 00` for
+broadcast. Neither keypad mode uses the generic TX/RX base IDs or TX rate.
+
+Blink SDO programming uses standard 8-byte frames on `0x600 + node` in
+pre-operational and operational states. `40` reads (reply `4F` for one byte),
+`2F` writes a single byte at offset 4 (reply `60`), and the index is little
+endian with subindex at offset 3. Unused request bytes must be zero. Replies
+use `0x580 + node` except as noted below.
+
+- `0x1018:01` (CANopen discovery only) returns `43 18 10 01 E2 03 00 00`.
+- `0x2010:00`: bitrate codes `00` = 1000, `02` = 500, `03` = 250, `04` = 125
+  kbit/s. Other codes are rejected. A valid change waits for the reply at the
+  old bitrate before restarting CAN and saving. Send NMT Start at the new rate.
+- `0x2013:00`: node ID, 1–127 in CANopen or 0–31 in CANLite. The write ACK is
+  on `0x580 + new node`; the new address is saved without changing the NMT state.
+- `0x2003:01`: live indicator brightness (0–63, 0 = minimum, not off).
+  `0x2003:05` saves the startup value without changing live brightness. A reset
+  restores the saved value. Only ECU-controlled keypad pixels use these levels.
+
+Backlight and other CANopen configuration objects are unsupported. Programming
+does not change the onboard LED or local output assignments.
+
+Optional `haltechProfile` affects only mode 9: `0` (3×5 A), `1` (3×5 B), `2` (2×4 A),
+or `3` (2×4 B). Omitting it preserves the saved selection. `getConfig.keypad`
+reports it when supported. Legacy modes 11 and 12 migrate to profiles `1` and `2`.
+`routes` has one integer per physical DPO: `0` means unassigned, `+N` follows button N,
+and `-N` toggles its output on each press. DI1–8 are buttons 1–8; AV1–8 are buttons
+9–16. Buttons beyond the CAN format's limit can still drive local outputs.
+The firmware validates all routes before saving, returns a normal acknowledgement,
+and includes the settings in `getConfig`. Settings persist; latched states do not.
+
+Optional `triggerHighMask` has one bit per DPO (bit 0 = DPO1): `0` triggers on
+input low and `1` on input high. The example uses low for DPO1 and high for DPO2.
+Omitting the mask preserves it. Older EEPROM keypad settings retain their routes
+and migrate to input low. A routed DPO always sinks on activation; the mask does
+not affect CAN key states or change the DPO's stored output polarity. Telemetry
+includes `keypadSinking` for assigned outputs in keypad modes.
+
+The optional `lighting` field is `0` (off, normal status LED), `1` (Follow buttons),
+or `2` (Follow buttons + ECU override). In mode `1` a pixel lights when its key
+is pressed or any DPO assigned to it is on. In mode `2` the ECU command wins,
+including explicit off. With no ECU command for the key, only an assigned DPO
+that is on lights its pixel; a press alone does not.
+Omitting it keeps the saved selection. Supporting Mini2 firmware reports
+`getConfig.keypad.lighting`; older firmware and DTM2 omit the field. The onboard
+NeoPixel stays a status LED. Key 1 starts at physical pixel 2; keys 2–16 follow
+in strip order; connect strip DIN to NEO on the back of the Mini2. CAN overrides
+are volatile. Blink lamp PDOs are addressed relative to the Blink node and
+accepted in the selected style while operational. CANopen steady and flashing
+masks update independently on `0x200 + node` and `0x300 + node`; clear both
+to switch a pixel off. `0x400 + node` selects indicator brightness (0 = dimmest,
+63 = brightest). Haltech 3×5 profiles handle six indicator banks;
+2×4 profiles handle three. The B slots mirror A's lamp format on their own node
+IDs pending bench verification. See the app CAN guide
+for wiring.
+
+Haltech sends `[1] 05` at startup and every 150 ms: `0x70C` for 3×5 A, `0x70D`
+for 3×5 B, `0x70A` for 2×4 A, or `0x70B` for 2×4 B. All four passed initial
+NSP recognition. Button IDs are `0x18C`, `0x18D`, `0x18A`,
+and `0x18B` respectively, all DLC 3. 2×4 sends keys 1–8 in byte 0 and zeros
+in bytes 1–2. Key 16 (AV8) may drive a local output but is not transmitted.
+
+For 3×5 A lamp writes, accept `0x60C` `[5] 22 00 62 bank mask` (banks 1–6) and
+respond on `0x58C` `[8] 60 00 62 bank 00 00 00 00`. Brightness uses `0x60C`
+`[6] 22 11 64 sub value 00` (`01` indicators, `02` backlight), with the same
+acknowledgement format. A zero indicator value returns the captured abort
+`80 11 64 01 32 00 09 06`. Backlight is acknowledged but not rendered. The ECU,
+not the keypad, sends the all-on and all-off lamp banks seen during NSP preview.
+
+Lamp and brightness writes use `0x600 + node`, with replies on `0x580 + node`
+when applicable. For 2×4, the lamp response starts with `22`, per the 2×4 A
+reference. For B use node `0x0B` (2×4) or `0x0D` (3×5). A write may be padded
+with trailing zeros to DLC 8. `mask=00` clears that bank, not other banks.
 
 ---
 

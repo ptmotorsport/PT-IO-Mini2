@@ -15,3 +15,12 @@ From the repository root in PowerShell:
 
   g++ -std=c++11 -Wall -Wextra -Werror -I test\io16\stubs -I src test\io16\test_io16.cpp src\can_modes.cpp -o "$env:TEMP\io16-tests.exe"
   & "$env:TEMP\io16-tests.exe"
+
+  g++ -std=c++11 -Wall -Wextra -Werror -I test\io16\stubs -I src test\dpo\test_dpo.cpp src\can_modes.cpp -o "$env:TEMP\dpo-tests.exe"
+  & "$env:TEMP\dpo-tests.exe"
+
+  g++ -std=c++14 -Wall -Wextra -Werror -I test\io16\stubs -I src test\keypad\test_keypad.cpp src\keypad.cpp -o "$env:TEMP\keypad-tests.exe"
+  & "$env:TEMP\keypad-tests.exe"
+
+  g++ -std=c++14 -Wall -Wextra -Werror -I test\io16\stubs -I src test\keypad_lights\test_keypad_lights.cpp src\keypad_lights.cpp src\keypad.cpp -o "$env:TEMP\keypad-lights-tests.exe"
+  & "$env:TEMP\keypad-lights-tests.exe"

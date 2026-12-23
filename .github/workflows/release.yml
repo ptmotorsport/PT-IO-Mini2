@@ -22,8 +22,26 @@ jobs:
 
     steps:
       - name: Validate release tag
+        id: release_meta
         run: |
-          [[ "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
+          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-dtm2)?$ ]]; then
+            echo '::error::Expected X.Y.Z, vX.Y.Z, or vX.Y.Z-dtm2'
+            exit 1
+          fi
+          version=${RELEASE_TAG#v}
+          board=PT-IO-Mini2
+          latest=true
+          if [[ "$version" == *-dtm2 ]]; then
+            version=${version%-dtm2}
+            board=PT-IO-DTM2
+            latest=false
+          fi
+          {
+            echo "board=$board"
+            echo "version=$version"
+            echo "bin_name=$board-$version.bin"
+            echo "make_latest=$latest"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,49 +70,29 @@ jobs:
         run: platformio run -e uno_r4_minima
 
       - name: Rename binary with version tag
+        env:
+          BOARD: ${{ steps.release_meta.outputs.board }}
+          BIN_NAME: ${{ steps.release_meta.outputs.bin_name }}
         run: |
           shopt -s nullglob
-          binaries=(.pio/build/uno_r4_minima/PT-IO-Mini2_fw*.bin)
+          binaries=(.pio/build/uno_r4_minima/"${BOARD}"_fw*.bin)
           if (( ${#binaries[@]} != 1 )); then
-            echo "::error::Expected exactly one firmware binary, found ${#binaries[@]}"
+            echo "::error::Expected one $BOARD firmware binary for $RELEASE_TAG, found ${#binaries[@]}"
             exit 1
           fi
-          cp -- "${binaries[0]}" "PT-IO-Mini2-${RELEASE_TAG}.bin"
-          echo "BIN_NAME=PT-IO-Mini2-${RELEASE_TAG}.bin" >> "$GITHUB_ENV"
+          cp -- "${binaries[0]}" "$BIN_NAME"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: PT-IO-Mini2 ${{ env.RELEASE_TAG }}
+          name: ${{ steps.release_meta.outputs.board }} ${{ steps.release_meta.outputs.version }}
           body: |
-            ## PT-IO-Mini2 Firmware ${{ env.RELEASE_TAG }}
-
             ${{ steps.release_notes.outputs.notes }}
 
-            ### Flashing instructions
-            **Method 1 — Arduino IDE**
-            1. Put the board into bootloader mode: double-press the RESET button (the LED will pulse)
-            2. Arduino IDE → Sketch → Upload Compiled Binary → select this `.bin` file
-            3. Select the correct COM port and click Upload
-
-            **Method 2 — command line (dfu-util)**
-            ```
-            dfu-util -d 2341:0369 -a 0 --dfuse-address 0x08000000 -D PT-IO-Mini2-${{ env.RELEASE_TAG }}.bin
-            ```
-
-            ### Modes supported
-            | Mode | Protocol |
-            |------|----------|
-            | 0 | PT Default 1 |
-            | 1 | Haltech IO12A |
-            | 2 | Haltech IO12B |
-            | 3 | Haltech IO12A&B |
-            | 4 | Haltech IO16A |
-            | 5 | Haltech IO16B |
-            | 6 | ECU Master CANSWB v3 (stub) |
-            | 7 | Motec E888 (stub) |
-            | 8 | Emtron (stub) |
-          files: ${{ env.BIN_NAME }}
+            **Flash only on ${{ steps.release_meta.outputs.board }} hardware.** In the Windows management app, put the board into DFU mode, select `${{ steps.release_meta.outputs.bin_name }}`, and choose Upload. Verify the board and firmware version after reboot.
+          files: ${{ steps.release_meta.outputs.bin_name }}
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}

@@ -1,4 +1,5 @@
 #include "can_modes.h"
+#include "dpo_frequency.h"
 
 static const char *CAN_MODE_NAMES[CAN_MODE_COUNT] = {
   "PT_Default1",
@@ -10,10 +11,10 @@ static const char *CAN_MODE_NAMES[CAN_MODE_COUNT] = {
   "ECU Master CANSWB v3",
   "Motec E888",
   "Emtron",
-  "reserved",
-  "reserved",
-  "reserved",
-  "reserved",
+  "Haltech CAN Keypad",
+  "Blink Marine Keypad",
+  "legacy Haltech Keypad 3x5 B",
+  "legacy Haltech Keypad 2x4 A",
   "reserved",
   "reserved",
   "reserved",
@@ -137,17 +138,7 @@ static uint16_t io12PeriodScaledToHz(uint32_t periodScaled) {
   // IO12 packed period uses 10 microsecond units:
   // periodScaled = period_us / 10
   // => Hz = 1,000,000 / period_us = 100,000 / periodScaled
-  uint32_t hz = (100000UL + (periodScaled / 2UL)) / periodScaled;
-  if (hz == 0U) {
-    hz = 1U;
-  }
-  if (hz < 10U) {
-    hz = 10U;
-  }
-  if (hz > 10000U) {
-    hz = 10000U;
-  }
-  return clampU16(hz);
+  return limitDpoFrequency((100000UL + (periodScaled / 2UL)) / periodScaled);
 }
 
 static uint32_t io12PeriodScaledFromCapture(uint32_t timerFreqHz, uint32_t periodCounts, bool hasPeriod) {
@@ -369,17 +360,13 @@ bool mode0HandleRx(const CanMsg &msg,
   uint8_t flagsB = msg.data[7];
 
   if (freqA != 0U) {
-    if (freqA < 50U) freqA = 50U;
-    if (freqA > 10000U) freqA = 10000U;
-    outputFreq[outA] = freqA;
+    outputFreq[outA] = limitDpoFrequency(freqA);
   } else if (outputFreq[outA] == 0U) {
     outputFreq[outA] = defaultPwmFreqHz;
   }
 
   if (freqB != 0U) {
-    if (freqB < 50U) freqB = 50U;
-    if (freqB > 10000U) freqB = 10000U;
-    outputFreq[outB] = freqB;
+    outputFreq[outB] = limitDpoFrequency(freqB);
   } else if (outputFreq[outB] == 0U) {
     outputFreq[outB] = defaultPwmFreqHz;
   }
@@ -726,10 +713,8 @@ static bool haltechIo16HandleRx(uint8_t mode,
     }
 
     uint16_t dutyRaw = static_cast<uint16_t>((msg.data[2] << 8) | msg.data[3]);
-    uint16_t hz = static_cast<uint16_t>((msg.data[4] << 8) | msg.data[5]);
-    if (hz == 0U) {
-      hz = defaultPwmFreqHz;
-    }
+    uint16_t requestedHz = static_cast<uint16_t>((msg.data[4] << 8) | msg.data[5]);
+    uint16_t hz = requestedHz == 0U ? defaultPwmFreqHz : limitDpoFrequency(requestedHz);
     uint8_t duty255 = mapDuty1000To255(dutyRaw);
 
     uint8_t idx = muxIndex;
@@ -1121,8 +1106,8 @@ static bool motecE888HandleRx(const CanMsg &msg,
   uint8_t duty2_255 = duty2;
   
   // Frequency in Hz (direct 1:1)
-  uint16_t freq1_hz = (freq1 == 0U) ? defaultPwmFreqHz : freq1;
-  uint16_t freq2_hz = (freq2 == 0U) ? defaultPwmFreqHz : freq2;
+  uint16_t freq1_hz = (freq1 == 0U) ? defaultPwmFreqHz : limitDpoFrequency(freq1);
+  uint16_t freq2_hz = (freq2 == 0U) ? defaultPwmFreqHz : limitDpoFrequency(freq2);
   
   // Apply to output channels
   if (baseChannel < 8) {
@@ -1487,10 +1472,10 @@ bool canModeHandleRx(uint8_t mode,
       pullupChanged = false;
       return emtronHandleRx(msg, rxBaseId, configOutFreqHz, defaultPwmFreqHz, outputFreq, outputDuty);
 
-    case CAN_MODE_RESERVED_9:
-    case CAN_MODE_RESERVED_10:
-    case CAN_MODE_RESERVED_11:
-    case CAN_MODE_RESERVED_12:
+    case CAN_MODE_HALTECH_KEYPAD:
+    case CAN_MODE_BLINK_KEYPAD:
+    case CAN_MODE_LEGACY_HALTECH_KEYPAD_B:
+    case CAN_MODE_LEGACY_HALTECH_KEYPAD_A_8:
     case CAN_MODE_RESERVED_13:
     case CAN_MODE_RESERVED_14:
     case CAN_MODE_RESERVED_15:
