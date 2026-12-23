@@ -1,12 +1,14 @@
 ﻿#include <Arduino.h>
 #include <Arduino_CAN.h>
 #include <EEPROM.h>
-#include <Wire.h>
+#include "IRQManager.h"
 #include "bsp_api.h"
 #include "r_ioport.h"
 #include "r_adc.h"
 #include "FspTimer.h"
 #include "can_modes.h"
+#include "dpo_frequency.h"
+#include "keypad.h"
 #include "protocol.h"
 
 // NeoPixel Configuration (raw BSP pin, not Arduino pin index)
@@ -163,7 +165,7 @@ const uint16_t DEFAULT_RX_BASE_ID = 0x640;
 const uint16_t DEFAULT_RX_TIMEOUT_MS = 2000;
 const uint16_t DEFAULT_PWM_FREQ_HZ = 300;
 const uint8_t DEFAULT_DI_DEBOUNCE_MS = 20;
-const uint8_t FW_VERSION = 0x0A;
+const uint8_t FW_VERSION = 0x0B;
 
 const uint8_t AUX_SWITCH_ANALOG_PULLUP_1 = 1U << 0;
 const uint8_t AUX_SWITCH_ANALOG_PULLUP_2 = 1U << 1;
@@ -221,6 +223,19 @@ struct Config {
 };
 
 Config config;
+uint8_t outFreqFallbackMask = 0;
+
+const uint8_t KEYPAD_AVI_COUNT = 4;  // AV5–8 are the same four physical pins as DI1–4.
+extern const uint8_t KEYPAD_KEY_COUNT = NUM_DIGITAL_IN + KEYPAD_AVI_COUNT;
+extern const uint8_t KEYPAD_DPO_COUNT = NUM_DIGITAL_OUT;
+constexpr int KEYPAD_EEPROM_ADDRESS = 64;
+static_assert(sizeof(Config) <= KEYPAD_EEPROM_ADDRESS, "Keypad settings overlap the main config");
+KeypadSettings keypadSettings = {};
+static KeypadButtons keypadButtons;
+static KeypadBus keypadBus;
+static KeypadOutputs keypadLocalOutputs;
+static uint32_t lastAdcSampleMs = 0;
+static bool adcSampleValid = false;
 
 // ADC driver
 adc_instance_ctrl_t adc_ctrl;
@@ -233,6 +248,20 @@ volatile uint8_t adcActiveBuf = 0;
 bool adcScanRunning = false;
 uint32_t adcScanFailCount = 0;
 bool outputSenseReady = false;
+static iic_master_instance_ctrl_t outputSenseI2c;
+static i2c_master_cfg_t outputSenseI2cConfig;
+static iic_master_extended_cfg_t outputSenseI2cTiming = {
+  IIC_MASTER_TIMEOUT_MODE_SHORT, IIC_MASTER_TIMEOUT_SCL_LOW_ENABLED, {0, 15, 16}
+};
+enum class SenseStep : uint8_t { Start, ConfigWrite, Convert, SelectRegister, Read };
+static SenseStep outputSenseStep = SenseStep::Start;
+static volatile i2c_master_event_t outputSenseEvent;
+static volatile bool outputSenseEventReady = false;
+static uint32_t outputSenseStepUs = 0;
+static uint8_t outputSenseIndex = 0;
+static uint8_t outputSenseValidMask = 0;
+static uint8_t outputSenseI2cData[3];
+static int16_t outputSenseRawCache[OUTPUT_SENSE_COUNT];
 
 // Output state
 uint8_t outputDuty[OUTPUT_SLOT_COUNT];
@@ -278,6 +307,9 @@ TelemetrySubscription telemetrySub = {false, TELEMETRY_FORMAT_TEXT, 1000, 0};
 
 // Runtime status
 uint32_t lastCanRxMs = 0;
+static uint32_t lastIo16DpoRxMs = 0;
+static Io16TxSchedule io16Schedule = {};
+static uint8_t io16CommandedMask = 0;
 uint32_t lastTxMs = 0;
 uint32_t lastLedMs = 0;
 bool outputsInSafeState = false;
@@ -486,81 +518,87 @@ void setAnalogPullupChannelBit(uint8_t ch, bool enabled) {
   applyAuxSwitchStates();
 }
 
-static bool adsWriteRegister(uint8_t reg, uint16_t value) {
-  Wire.beginTransmission(OUTPUT_SENSE_I2C_ADDRESS);
-  Wire.write(reg);
-  Wire.write(static_cast<uint8_t>((value >> 8) & 0xFFU));
-  Wire.write(static_cast<uint8_t>(value & 0xFFU));
-  return Wire.endTransmission() == 0;
-}
-
-static bool adsReadRegister(uint8_t reg, uint16_t &value) {
-  Wire.beginTransmission(OUTPUT_SENSE_I2C_ADDRESS);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) {
-    return false;
-  }
-  if (Wire.requestFrom(static_cast<int>(OUTPUT_SENSE_I2C_ADDRESS), 2) != 2) {
-    return false;
-  }
-  value = static_cast<uint16_t>((Wire.read() << 8) | Wire.read());
-  return true;
+static void outputSenseI2cCallback(i2c_master_callback_args_t *args) {
+  outputSenseEvent = args->event;
+  outputSenseEventReady = true;
 }
 
 static void initOutputSenseAdc() {
-  Wire.begin();
-  Wire.setClock(400000);
-
-  uint16_t configReg = 0;
-  outputSenseReady = adsReadRegister(0x01, configReg);
+  // Minima A4/A5 use IIC1. Match the Arduino core's 400 kHz pin and clock settings.
+  const uint32_t pins = IOPORT_CFG_PULLUP_ENABLE | IOPORT_CFG_DRIVE_MID |
+                        IOPORT_CFG_PERIPHERAL_PIN | IOPORT_PERIPHERAL_IIC;
+  if (R_IOPORT_PinCfg(&g_ioport_ctrl, BSP_IO_PORT_01_PIN_01, pins) != FSP_SUCCESS ||
+      R_IOPORT_PinCfg(&g_ioport_ctrl, BSP_IO_PORT_01_PIN_00, pins) != FSP_SUCCESS) return;
+  auto &cfg = outputSenseI2cConfig;
+  cfg.channel = 1;
+  cfg.rate = I2C_MASTER_RATE_FAST;
+  cfg.slave = OUTPUT_SENSE_I2C_ADDRESS;
+  cfg.addr_mode = I2C_MASTER_ADDR_MODE_7BIT;
+  cfg.ipl = 12;
+  cfg.rxi_irq = cfg.txi_irq = cfg.tei_irq = cfg.eri_irq = FSP_INVALID_VECTOR;
+  cfg.p_callback = outputSenseI2cCallback;
+  cfg.p_extend = &outputSenseI2cTiming;
+  I2CIrqReq_t irq = {&cfg, nullptr};
+  outputSenseReady = IRQManager::getInstance().addPeripheral(IRQ_I2C_MASTER, &irq) &&
+                     R_IIC_MASTER_Open(&outputSenseI2c, &cfg) == FSP_SUCCESS;
 }
 
-static bool readOutputSenseRaw(uint8_t channel, int16_t &raw) {
-  if (!outputSenseReady || channel >= OUTPUT_SENSE_COUNT) {
-    raw = 0;
-    return false;
-  }
-
-  uint16_t configWord = static_cast<uint16_t>(0x8000U |
-                                              ((0x4U + channel) << 12) |
-                                              0x0100U |
-                                              0x00E0U |
-                                              0x0003U);
-  if (!adsWriteRegister(0x01, configWord)) {
-    outputSenseReady = false;
-    raw = 0;
-    return false;
-  }
-
-  for (int attempt = 0; attempt < 8; attempt++) {
-    delay(2);
-    uint16_t statusWord = 0;
-    if (!adsReadRegister(0x01, statusWord)) {
-      outputSenseReady = false;
-      raw = 0;
-      return false;
+static void outputSenseService() {
+  if (!outputSenseReady) return;
+  uint32_t now = micros();
+  fsp_err_t result = FSP_SUCCESS;
+  switch (outputSenseStep) {
+    case SenseStep::Start: {
+      uint8_t channel = OUTPUT_SENSE_CHANNELS[outputSenseIndex];
+      // Single shot, 860 SPS, ±6.144 V, comparator disabled (unchanged).
+      outputSenseI2cData[0] = 0x01U;
+      outputSenseI2cData[1] = static_cast<uint8_t>(0xC1U | (channel << 4));
+      outputSenseI2cData[2] = 0xE3U;
+      outputSenseEventReady = false;
+      result = R_IIC_MASTER_Write(&outputSenseI2c, outputSenseI2cData, 3, false);
+      outputSenseStep = SenseStep::ConfigWrite;
+      break;
     }
-    if ((statusWord & 0x8000U) != 0U) {
-      uint16_t conversion = 0;
-      if (!adsReadRegister(0x00, conversion)) {
-        outputSenseReady = false;
-        raw = 0;
-        return false;
+    case SenseStep::Convert:
+      if (now - outputSenseStepUs < 2000U) return; // Worst-case ADS1115 conversion at 860 SPS fits in 2 ms.
+      outputSenseI2cData[0] = 0x00U;
+      outputSenseEventReady = false;
+      result = R_IIC_MASTER_Write(&outputSenseI2c, outputSenseI2cData, 1, false);
+      outputSenseStep = SenseStep::SelectRegister;
+      break;
+    default:
+      if (!outputSenseEventReady) {
+        if (now - outputSenseStepUs < 2500U) return;
+        result = FSP_ERR_TIMEOUT;
+      } else if (outputSenseStep == SenseStep::Read && outputSenseEvent == I2C_MASTER_EVENT_RX_COMPLETE) {
+        outputSenseRawCache[outputSenseIndex] = static_cast<int16_t>((outputSenseI2cData[0] << 8) | outputSenseI2cData[1]);
+        outputSenseValidMask |= 1U << outputSenseIndex;
+        outputSenseIndex = (outputSenseIndex + 1U) % OUTPUT_SENSE_COUNT;
+        outputSenseStep = SenseStep::Start;
+      } else if (outputSenseEvent == I2C_MASTER_EVENT_TX_COMPLETE && outputSenseStep == SenseStep::ConfigWrite) {
+        outputSenseStep = SenseStep::Convert;
+      } else if (outputSenseEvent == I2C_MASTER_EVENT_TX_COMPLETE && outputSenseStep == SenseStep::SelectRegister) {
+        outputSenseEventReady = false;
+        result = R_IIC_MASTER_Read(&outputSenseI2c, outputSenseI2cData, 2, false);
+        outputSenseStep = SenseStep::Read;
+      } else {
+        result = FSP_ERR_ABORTED;
       }
-      raw = static_cast<int16_t>(conversion);
-      return true;
-    }
+      break;
   }
-
-  raw = 0;
-  return false;
+  outputSenseStepUs = now;
+  if (result != FSP_SUCCESS) {
+    // shortcut: disable voltage sensing until reboot on an I2C fault; add recovery if hot-plug is needed.
+    outputSenseReady = false;
+    R_IIC_MASTER_Close(&outputSenseI2c);
+  }
 }
 
 static bool readOutputSenseVoltages(float outVoltages[OUTPUT_SENSE_COUNT], int16_t outRaw[OUTPUT_SENSE_COUNT]) {
   bool allOk = outputSenseReady;
   for (int i = 0; i < OUTPUT_SENSE_COUNT; i++) {
-    int16_t raw = 0;
-    bool ok = readOutputSenseRaw(OUTPUT_SENSE_CHANNELS[i], raw);
+    bool ok = outputSenseReady && (outputSenseValidMask & (1U << i));
+    int16_t raw = ok ? outputSenseRawCache[i] : 0;
     outRaw[i] = raw;
     if (ok) {
       float adcVolts = (static_cast<float>(raw) * OUTPUT_SENSE_FULL_SCALE_VOLTS) / 32767.0f;
@@ -679,16 +717,23 @@ static void adcService() {
 
   if (adcScanRunning) {
     adc_status_t status;
-    R_ADC_StatusGet(&adc_ctrl, &status);
+    if (R_ADC_StatusGet(&adc_ctrl, &status) != FSP_SUCCESS) return;
     if (status.state == ADC_STATE_SCAN_IN_PROGRESS) {
       return;
     }
 
     uint8_t writeBuf = adcActiveBuf ^ 1U;
+    bool valid = true;
     for (int i = 0; i < NUM_ANALOG; i++) {
-      R_ADC_Read(&adc_ctrl, static_cast<adc_channel_t>(ANALOG_CHANNELS[i]), &adcBuf[writeBuf][i]);
+      if (R_ADC_Read(&adc_ctrl, static_cast<adc_channel_t>(ANALOG_CHANNELS[i]), &adcBuf[writeBuf][i]) != FSP_SUCCESS) {
+        valid = false;
+      }
     }
-    adcActiveBuf = writeBuf;
+    if (valid) {
+      adcActiveBuf = writeBuf;
+      lastAdcSampleMs = millis();
+      adcSampleValid = true;
+    }
     adcScanRunning = false;
   }
 
@@ -746,6 +791,7 @@ void applyOverrideDefaultsForMode(Config &cfg) {
 }
 
 void setDefaults(Config &cfg) {
+  outFreqFallbackMask = 0;
   cfg.magic = CONFIG_MAGIC;
   cfg.version = CONFIG_VERSION;
   cfg.canSpeedKbps = DEFAULT_CAN_SPEED_KBPS;
@@ -770,7 +816,7 @@ void setDefaults(Config &cfg) {
 void saveConfig() {
   config.crc = computeCrc(config);
   EEPROM.put(0, config);
-  Serial.println("[EEPROM] config written");
+  if (!telemetryOutputPending()) Serial.println("[EEPROM] config written");
 }
 
 static void loadConfig() {
@@ -803,7 +849,8 @@ static void loadConfig() {
   }
   // Validate frequency values â€” corrupted EEPROM can yield garbage
   for (int p = 0; p < 4; p++) {
-    if (config.outFreqHz[p] < 50 || config.outFreqHz[p] > 10000) {
+    if (!validDpoFrequency(config.outFreqHz[p])) {
+      outFreqFallbackMask |= 1U << p;
       config.outFreqHz[p] = DEFAULT_PWM_FREQ_HZ;
     }
   }
@@ -994,7 +1041,7 @@ static void initCaptureTimer(FspTimer &timer, CaptureCtx &ctx, uint8_t gptChanne
   diTimerFreq[idxB] = ctx.timerFreqHz;
 }
 
-bool setCanBitrate(uint16_t kbps) {
+static bool setCanBitrate(uint16_t kbps) {
   CanBitRate rate;
   switch (kbps) {
     case 125: rate = CanBitRate::BR_125k; break;
@@ -1004,8 +1051,20 @@ bool setCanBitrate(uint16_t kbps) {
     default: return false;
   }
   CAN.end();
+  while (CAN.available()) CAN.read(); // The software RX queue survives CAN.end().
   canInitOk = CAN.begin(rate);
+  if (canInitOk) keypadBus = {};
   return canInitOk;
+}
+
+bool setConfiguredCanBitrate(uint16_t kbps) {
+  if (canInitOk && kbps == config.canSpeedKbps) return true;
+  if (!setCanBitrate(kbps)) {
+    setCanBitrate(config.canSpeedKbps);
+    return false;
+  }
+  config.canSpeedKbps = kbps;
+  return true;
 }
 
 // swPwmIsr removed - using hardware PWM instead
@@ -1030,27 +1089,40 @@ static void reinitOutputTimer(FspTimer &timer,
   cachedCounts = 0xFFFFFFFFUL;
 }
 
+bool keypadOwnsOutput(uint8_t channel) {
+  return isKeypadMode(config.canMode) && keypadSettings.routes[channel] != 0;
+}
+
+uint8_t keypadDuty(uint8_t channel, uint8_t fallback) {
+  if (!keypadOwnsOutput(channel)) return fallback;
+  return (keypadLocalOutputs.sinking & (1U << channel)) ? 255U : 0U;
+}
+
 // Apply output values using hardware PWM (one channel per GPT on DTM2)
 void applyOutputs(bool useSafeState) {
   uint8_t newDuty[NUM_DIGITAL_OUT];
+  bool debug = rxDebug && !telemetryOutputPending();
 
   for (int i = 0; i < NUM_DIGITAL_OUT; i++) {
     uint8_t duty = outputDuty[i];
     // Apply safe state only to channels NOT under app duty override
     bool isOverridden = (config.dutyOverrideMask >> i) & 0x01;
-    if (useSafeState && !isOverridden) {
+    bool waitingForIo16 = isHaltechIo16Mode(config.canMode) && (io16CommandedMask & (1U << i)) == 0U;
+    if ((useSafeState || waitingForIo16) && !isOverridden) {
       bool safeOn = (config.safeMask >> i) & 0x01;
       duty = safeOn ? 255 : 0;
+      if (waitingForIo16) outputDuty[i] = duty;
     }
     bool activeHigh = (config.activeMask >> i) & 0x01;
     if (activeHigh) duty = 255 - duty;
+    duty = keypadDuty(i, duty); // A local route commands the ground switch, not an inverted DPO level.
     bool stageInverted = ((OUTPUT_STAGE_INVERT_MASK >> i) & 0x01U) != 0U;
     if (stageInverted) duty = 255 - duty;
     newDuty[i] = duty;
   }
 
   if (gpt6_out.is_opened() && outputFreq[0] != lastAppliedOutputFreqHz[0]) {
-    if (rxDebug) {
+    if (debug) {
       Serial.print("[FREQ OUT1 "); Serial.print(lastAppliedOutputFreqHz[0]);
       Serial.print("->"); Serial.print(outputFreq[0]); Serial.println("Hz]");
     }
@@ -1058,7 +1130,7 @@ void applyOutputs(bool useSafeState) {
     lastAppliedOutputFreqHz[0] = outputFreq[0];
   }
   if (gpt5_out.is_opened() && outputFreq[1] != lastAppliedOutputFreqHz[1]) {
-    if (rxDebug) {
+    if (debug) {
       Serial.print("[FREQ OUT2 "); Serial.print(lastAppliedOutputFreqHz[1]);
       Serial.print("->"); Serial.print(outputFreq[1]); Serial.println("Hz]");
     }
@@ -1066,7 +1138,7 @@ void applyOutputs(bool useSafeState) {
     lastAppliedOutputFreqHz[1] = outputFreq[1];
   }
   if (gpt4_out.is_opened() && outputFreq[2] != lastAppliedOutputFreqHz[2]) {
-    if (rxDebug) {
+    if (debug) {
       Serial.print("[FREQ OUT3 "); Serial.print(lastAppliedOutputFreqHz[2]);
       Serial.print("->"); Serial.print(outputFreq[2]); Serial.println("Hz]");
     }
@@ -1074,7 +1146,7 @@ void applyOutputs(bool useSafeState) {
     lastAppliedOutputFreqHz[2] = outputFreq[2];
   }
   if (gpt7_out.is_opened() && outputFreq[3] != lastAppliedOutputFreqHz[3]) {
-    if (rxDebug) {
+    if (debug) {
       Serial.print("[FREQ OUT4 "); Serial.print(lastAppliedOutputFreqHz[3]);
       Serial.print("->"); Serial.print(outputFreq[3]); Serial.println("Hz]");
     }
@@ -1100,7 +1172,7 @@ void applyOutputs(bool useSafeState) {
     uint32_t counts = (period * (uint32_t)(255U - newDuty[0])) / 255U;
     if (counts >= period) counts = period - 1;
     if (lastAppliedPwmCounts[0] != counts) {
-      if (rxDebug) { Serial.print("[PWM OUT1 "); Serial.print(lastAppliedPwmCounts[0]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
+      if (debug) { Serial.print("[PWM OUT1 "); Serial.print(lastAppliedPwmCounts[0]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
       gpt6_out.set_duty_cycle(counts, CHANNEL_B);
       lastAppliedPwmCounts[0] = counts;
     }
@@ -1119,7 +1191,7 @@ void applyOutputs(bool useSafeState) {
     uint32_t counts = (period * (uint32_t)(255U - newDuty[1])) / 255U;
     if (counts >= period) counts = period - 1;
     if (lastAppliedPwmCounts[1] != counts) {
-      if (rxDebug) { Serial.print("[PWM OUT2 "); Serial.print(lastAppliedPwmCounts[1]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
+      if (debug) { Serial.print("[PWM OUT2 "); Serial.print(lastAppliedPwmCounts[1]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
       gpt5_out.set_duty_cycle(counts, CHANNEL_B);
       lastAppliedPwmCounts[1] = counts;
     }
@@ -1138,7 +1210,7 @@ void applyOutputs(bool useSafeState) {
     uint32_t counts = (period * (uint32_t)(255U - newDuty[2])) / 255U;
     if (counts >= period) counts = period - 1;
     if (lastAppliedPwmCounts[2] != counts) {
-      if (rxDebug) { Serial.print("[PWM OUT3 "); Serial.print(lastAppliedPwmCounts[2]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
+      if (debug) { Serial.print("[PWM OUT3 "); Serial.print(lastAppliedPwmCounts[2]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
       gpt4_out.set_duty_cycle(counts, CHANNEL_A);
       lastAppliedPwmCounts[2] = counts;
     }
@@ -1157,7 +1229,7 @@ void applyOutputs(bool useSafeState) {
     uint32_t counts = (period * (uint32_t)(255U - newDuty[3])) / 255U;
     if (counts >= period) counts = period - 1;
     if (lastAppliedPwmCounts[3] != counts) {
-      if (rxDebug) { Serial.print("[PWM OUT4 "); Serial.print(lastAppliedPwmCounts[3]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
+      if (debug) { Serial.print("[PWM OUT4 "); Serial.print(lastAppliedPwmCounts[3]); Serial.print("->"); Serial.print(counts); Serial.println("]"); }
       gpt7_out.set_duty_cycle(counts, CHANNEL_A);
       lastAppliedPwmCounts[3] = counts;
     }
@@ -1168,7 +1240,88 @@ void applyOutputs(bool useSafeState) {
 // the CAN drain loop (flash writes can block for ms and stall the SW PWM ISR).
 static bool pendingConfigSave = false;
 
-static void handleCanRx(const CanMsg &msg) {
+static void saveKeypadSettings() {
+  KeypadRecord record = {KEYPAD_EEPROM_MAGIC, keypadSettingsCrc(keypadSettings), keypadSettings};
+  EEPROM.put(KEYPAD_EEPROM_ADDRESS, record);
+}
+
+static void loadKeypadSettings() {
+  KeypadRecord record = {};
+  EEPROM.get(KEYPAD_EEPROM_ADDRESS, record);
+  readKeypadRecord(record, keypadSettings, KEYPAD_KEY_COUNT, KEYPAD_DPO_COUNT);
+  if (migrateLegacyHaltechMode(config.canMode, keypadSettings)) {
+    saveKeypadSettings();
+    saveConfig();
+  }
+}
+
+void setKeypadSettings(const KeypadSettings &settings) {
+  if (memcmp(&keypadSettings, &settings, sizeof(settings)) == 0) return;
+  bool haltechChanged = config.canMode == CAN_MODE_HALTECH_KEYPAD && keypadSettings.haltechProfile != settings.haltechProfile;
+  bool blinkStyleChanged = config.canMode == CAN_MODE_BLINK_KEYPAD && keypadSettings.style != settings.style;
+  bool blinkNodeChanged = config.canMode == CAN_MODE_BLINK_KEYPAD && keypadSettings.blinkNodeId != settings.blinkNodeId;
+  bool routesChanged = haltechChanged || blinkStyleChanged || keypadSettings.triggerHighMask != settings.triggerHighMask ||
+                       memcmp(keypadSettings.routes, settings.routes, sizeof(settings.routes)) != 0;
+  if (haltechChanged) keypadButtons = {};
+  if (haltechChanged || blinkStyleChanged || blinkNodeChanged) keypadBus = {};
+  if (routesChanged && isKeypadMode(config.canMode)) {
+    for (uint8_t i = 0; i < NUM_DIGITAL_OUT; i++) {
+      if (keypadSettings.routes[i] || settings.routes[i]) outputDuty[i] = (config.safeMask & (1U << i)) ? 255U : 0U;
+    }
+  }
+  keypadSettings = settings;
+  if (routesChanged) {
+    keypadLocalOutputs = {};
+    if (isKeypadMode(config.canMode)) applyOutputs(true);
+  }
+  saveKeypadSettings();
+}
+
+static void resetKeypadForModeChange(uint8_t previousMode) {
+  if (previousMode == config.canMode || (!isKeypadMode(previousMode) && !isKeypadMode(config.canMode))) return;
+  keypadButtons = {};
+  keypadLocalOutputs = {};
+  keypadBus = {};
+  outputsInSafeState = true;
+  for (uint8_t i = 0; i < NUM_DIGITAL_OUT; i++) {
+    outputDuty[i] = (config.safeMask & (1U << i)) ? 255U : 0U;
+    outputFreq[i] = config.outFreqHz[i];
+  }
+  applyOutputs(true);
+  for (size_t queued = CAN.available(); queued > 0; --queued) CAN.read();
+}
+
+static void resetIo16ForModeChange(uint8_t previousMode) {
+  if (previousMode == config.canMode ||
+      (!isHaltechIo16Mode(previousMode) && !isHaltechIo16Mode(config.canMode))) return;
+  static_assert(IO16_DPO_COUNT == NUM_DIGITAL_OUT, "IO16 must match the physical DPO count");
+  io16ResetInputConfig();
+  io16ResetTxSchedule(io16Schedule, micros());
+  lastIo16DpoRxMs = 0;
+  io16CommandedMask = 0;
+  outputsInSafeState = true;
+  for (size_t queued = CAN.available(); queued > 0; --queued) CAN.read();
+  for (uint8_t i = 0; i < NUM_DIGITAL_OUT; i++) {
+    uint8_t bit = 1U << i;
+    if (!(config.dutyOverrideMask & bit)) outputDuty[i] = (config.safeMask & bit) ? 255U : 0U;
+    if (!(config.freqOverrideMask & bit)) outputFreq[i] = config.outFreqHz[i];
+  }
+  applyOutputs(true);
+}
+
+static bool sendCanFrame(uint32_t id, const uint8_t *data, uint8_t len, bool waitForTx = false);
+
+static void handleCanRx(const CanMsg &msg, BlinkWrite &blinkWrite) {
+  if (isKeypadMode(config.canMode)) {
+    ModeTxFrame reply;
+    BlinkProgramming programming{config.canSpeedKbps};
+    bool replyReady = keypadReceive(keypadBus, config.canMode, keypadSettings, msg.id, msg.data, msg.data_length,
+                                    reply, nullptr, &programming);
+    bool changesAddress = programming.write.setting == BlinkSetting::NodeId || programming.write.setting == BlinkSetting::Bitrate;
+    if (replyReady && sendCanFrame(reply.id, reply.data, reply.len, changesAddress)) blinkWrite = programming.write;
+    return;
+  }
+
   // Snapshot duty/freq/safe/active so we can detect whether outputs actually
   // changed, and so overridden channels/parameters can be reverted below.
   uint8_t  prevDuty[OUTPUT_SLOT_COUNT];
@@ -1212,7 +1365,7 @@ static void handleCanRx(const CanMsg &msg) {
       outputDuty[i] = prevDuty[i];
     }
     if ((config.freqOverrideMask >> i) & 0x01) {
-      outputFreq[i] = prevFreq[i];
+      outputFreq[i] = config.outFreqHz[i];
     }
     if ((config.safeOverrideMask >> i) & 0x01) {
       config.safeMask = static_cast<uint8_t>((config.safeMask & ~bit) | (prevSafeMask & bit));
@@ -1233,6 +1386,23 @@ static void handleCanRx(const CanMsg &msg) {
     applyInputPullups();
   }
 
+  bool firstIo16Command = false;
+  if (isHaltechIo16Mode(config.canMode)) {
+    if (msg.id != io16BaseId(config.canMode)) {
+      if (changed) applyOutputs(outputsInSafeState);
+      return;
+    }
+    uint32_t now = millis();
+    if (now - lastIo16DpoRxMs > config.rxTimeoutMs) {
+      io16CommandedMask = 0;
+      outputsInSafeState = true;
+    }
+    uint8_t bit = 1U << (msg.data[0] & 0x0FU);
+    firstIo16Command = (io16CommandedMask & bit) == 0U;
+    io16CommandedMask |= bit;
+    lastIo16DpoRxMs = now;
+  }
+
   // Only re-apply PWM when output behavior can change:
   //  - duty/freq changed
   //  - safe/active mask changed
@@ -1243,8 +1413,8 @@ static void handleCanRx(const CanMsg &msg) {
     return;
   }
 
-  if (outputsChanged || changed || outputsInSafeState) {
-    if (rxDebug) {
+  if (outputsChanged || changed || outputsInSafeState || firstIo16Command) {
+    if (rxDebug && !telemetryOutputPending()) {
       Serial.print("[OUT id=0x"); Serial.print(msg.id, HEX);
       Serial.print(" trig=");
       if (outputsInSafeState) Serial.print("safe");
@@ -1268,32 +1438,31 @@ static void processCan() {
   // Any remaining frames will be picked up on the next loop().
   const uint8_t MAX_RX_PER_LOOP = 12;
   uint8_t count = 0;
-  while (CAN.available() && count < MAX_RX_PER_LOOP) {
+  BlinkWrite blinkWrite;
+  while (CAN.available() && count < MAX_RX_PER_LOOP && blinkWrite.setting == BlinkSetting::None) {
     CanMsg msg = CAN.read();
     lastCanRxMs = millis();
     if (canRxCount != 0xFFFF) {
       canRxCount++;
     }
-    handleCanRx(msg);
+    handleCanRx(msg, blinkWrite);
     count++;
+  }
+
+  if (blinkWrite.setting == BlinkSetting::Bitrate) {
+    if (blinkWrite.value != config.canSpeedKbps && setConfiguredCanBitrate(blinkWrite.value)) saveConfig();
+  } else if (blinkWrite.setting == BlinkSetting::NodeId && blinkWrite.value != keypadSettings.blinkNodeId) {
+    keypadSettings.blinkNodeId = static_cast<uint8_t>(blinkWrite.value);
+    keypadBus.keysPending = true;
+    saveKeypadSettings();
   }
 }
 
-static void sendCanFrame(uint32_t id, const uint8_t *data, uint8_t len) {
+static bool sendCanFrame(uint32_t id, const uint8_t *data, uint8_t len, bool waitForTx) {
   if (len > 0 && data == nullptr) {
-    return;
+    return false;
   }
-  // Zero-init the whole struct â€” CanMsg has fields beyond id/data_length/data
-  // (e.g. rtr, extended flags) that the RA4M1 CAN controller reads.
-  // Without this, those fields are garbage on calls 2-N and the controller
-  // rejects or mangles the frame.
-  CanMsg tx;
-  memset(&tx, 0, sizeof(tx));
-  tx.id = id;
-  tx.data_length = len;
-  if (len > 0) {
-    memcpy(tx.data, data, len);
-  }
+  CanMsg tx(id, len, data);
 
   // Bounded retry so burst TX frames are not dropped on a busy mailbox,
   // but without long blocking delays that starve foreground work.
@@ -1301,24 +1470,83 @@ static void sendCanFrame(uint32_t id, const uint8_t *data, uint8_t len) {
   uint32_t startUs = micros();
   bool ok = false;
   do {
-    ok = CAN.write(tx);
+    ok = CAN.write(tx) > 0;
     if (!ok) {
       delayMicroseconds(20);
     }
   } while (!ok && (micros() - startUs < txTimeoutUs));
 
+  if (ok && waitForTx) {
+    // Arduino_CAN uses mailbox 0 for standard IDs; the FSP TX ISR clears TRMREQ on completion.
+    auto &mailbox = R_CAN0->MCTL_TX[CAN_MAILBOX_ID_0];
+    startUs = micros();
+    while ((mailbox & R_CAN0_MCTL_TX_TRMREQ_Msk) && micros() - startUs < 5000U) {}
+    if ((mailbox & (R_CAN0_MCTL_TX_TRMREQ_Msk | R_CAN0_MCTL_TX_TRMABT_Msk)) || R_CAN0->STR_b.BOST) {
+      mailbox = 0U; // Cancel a pending programming reply rather than changing settings after a timeout.
+      ok = false;
+    }
+  }
   if (ok) {
-    delayMicroseconds(150);  // one frame-time at 1Mbps; ensures mailbox is free for next send
+    if (!waitForTx) delayMicroseconds(150); // One frame-time at 1 Mbps.
     if (canTxCount != 0xFFFF) {
       canTxCount++;
     }
   } else {
-    if (rxDebug) {
+    if (rxDebug && !telemetryOutputPending()) {
       Serial.print("[TX FAIL 0x"); Serial.print(tx.id, HEX); Serial.println("]");
     }
     if (canTxFail != 0xFFFF) {
       canTxFail++;
     }
+  }
+  return ok;
+}
+
+static void serviceKeypad(uint32_t now) {
+  uint16_t pressedDi = 0;
+  for (uint8_t i = 0; i < NUM_DIGITAL_IN; i++) {
+    if (!readDigitalIn(i)) pressedDi |= 1U << i;
+  }
+  const uint16_t *avi = adcSampleValid && now - lastAdcSampleMs <= 100U ? adcBuf[adcActiveBuf] : nullptr;
+  keypadSample(keypadButtons, pressedDi, NUM_DIGITAL_IN, avi, KEYPAD_AVI_COUNT, getDiDebounceMs(), now);
+  uint8_t previous = keypadLocalOutputs.sinking;
+  keypadUpdateOutputs(keypadLocalOutputs, keypadButtons, keypadSettings, NUM_DIGITAL_OUT);
+  if (keypadLocalOutputs.sinking != previous) applyOutputs(true);
+  if (!canInitOk) return;
+  ModeTxFrame frames[4];
+  uint8_t count = keypadFrames(keypadBus, config.canMode, keypadSettings, keypadButtons, now, frames);
+  for (uint8_t i = 0; i < count; i++) sendCanFrame(frames[i].id, frames[i].data, frames[i].len);
+}
+
+static void sendIo16TxFrames(uint8_t groups) {
+  Io16InputSnapshot inputs = {};
+  if (groups & (IO16_TX_HIGH | IO16_TX_INPUT_MUX)) {
+    readAnalogRawAll(inputs.analogRaw14); // Dedicated AV1–4, then shared DI/AV5–8.
+    for (uint8_t i = 0; i < NUM_DIGITAL_IN; i++) {
+      if (diDebouncedState[i]) inputs.digitalInMask |= 1U << i;
+      noInterrupts();
+      inputs.period[i] = diPeriodCounts[i];
+      uint32_t high = diHighCounts[i];
+      inputs.hasPeriod[i] = diHasPeriod[i];
+      interrupts();
+      inputs.timerFreq[i] = diTimerFreq[i];
+      inputs.activeCounts[i] = diActiveCounts(i, inputs.period[i], high);
+    }
+  }
+  if (groups & IO16_TX_HIGH) {
+    ModeTxFrame frames[4];
+    io16BuildHighFrames(config.canMode, inputs, frames);
+    for (const auto &frame : frames) sendCanFrame(frame.id, frame.data, frame.len);
+  }
+  if (groups & IO16_TX_INPUT_MUX) {
+    ModeTxFrame frame;
+    io16BuildInputMuxFrame(config.canMode, inputs, io16Schedule, frame);
+    sendCanFrame(frame.id, frame.data, frame.len);
+  }
+  if (groups & IO16_TX_STATUS) {
+    ModeTxFrame frame;
+    io16BuildStatusFrame(config.canMode, FW_VERSION, frame);
+    sendCanFrame(frame.id, frame.data, frame.len);
   }
 }
 
@@ -1583,7 +1811,7 @@ static void printHelp() {
   Serial.println("  RXTIMEOUT <ms>         - Set RX timeout in ms");
   Serial.println("  CANMODE <0-15>          - Set CAN mode");
   Serial.println("  OUT <ch> <duty%>        - Set output duty 0-100% (1-4)");
-  Serial.println("  OUTFREQ <ch> <hz>       - Set output PWM freq (1-4)");
+  Serial.println("  OUTFREQ <ch> <hz>       - Set DPO1-4 PWM freq (1-20000 Hz)");
   Serial.println("  CONFIG                 - Print stored configuration");
   Serial.println("  SERIALOVERRIDE <mask>  - Set serial override mask (0x00-0xFF)");
   Serial.println("  SAFE <ch> <0|1>         - Set safe state for output (1-4)");
@@ -1835,6 +2063,7 @@ static void handleSerial() {
   String line = readLine();
   if (line.length() == 0) return;
   line.trim();
+  uint8_t previousMode = config.canMode;
   
   // Detect JSON commands (start with '{')
   if (line.startsWith("{")) {
@@ -1847,6 +2076,8 @@ static void handleSerial() {
       config.safeMask, config.activeMask, config.inputPullupMask,
       configChanged, outputsChanged, pullupChanged
     );
+    resetIo16ForModeChange(previousMode);
+    resetKeypadForModeChange(previousMode);
     
     if (!result.success) {
       sendJsonError(result.errorMsg.c_str());
@@ -1903,7 +2134,14 @@ static void handleSerial() {
     }
     
     if (result.errorMsg == "resetDefaults") {
+      if (!setConfiguredCanBitrate(DEFAULT_CAN_SPEED_KBPS)) {
+        sendJsonError("Could not restore the default CAN bitrate");
+        return;
+      }
       setDefaults(config);
+      resetIo16ForModeChange(previousMode);
+      resetKeypadForModeChange(previousMode);
+      setKeypadSettings({});
       saveConfig();
       for (int p = 0; p < 4; p++) {
         outputFreq[p] = config.outFreqHz[p];
@@ -1942,7 +2180,14 @@ static void handleSerial() {
     return;
   }
   if (cmd == "DEFAULTS") {
+    if (!setConfiguredCanBitrate(DEFAULT_CAN_SPEED_KBPS)) {
+      Serial.println("ERR: Could not restore the default CAN bitrate");
+      return;
+    }
     setDefaults(config);
+    resetIo16ForModeChange(previousMode);
+    resetKeypadForModeChange(previousMode);
+    setKeypadSettings({});
     saveConfig();
     for (int p = 0; p < 4; p++) {
       outputFreq[p] = config.outFreqHz[p];
@@ -2106,20 +2351,36 @@ static void handleSerial() {
       Serial.println("ERR: CANMODE <0-15>");
       return;
     }
+    KeypadSettings settings = keypadSettings;
+    bool legacy = migrateLegacyHaltechMode(mode, settings);
     config.canMode = mode;
+    if (previousMode != mode && (isKeypadMode(previousMode) || isKeypadMode(mode))) {
+      applyOverrideDefaultsForMode(config);
+    }
+    resetIo16ForModeChange(previousMode);
+    resetKeypadForModeChange(previousMode);
+    if (legacy) setKeypadSettings(settings);
     saveConfig();
     Serial.println("OK");
     return;
   }
 
   if (cmd.startsWith("OUTFREQ")) {
-    uint8_t ch = static_cast<uint8_t>(getArg(1).toInt());
-    uint16_t hz = static_cast<uint16_t>(getArg(2).toInt());
-    if (ch < 1 || ch > 4 || hz == 0) {
+    long ch = getArg(1).toInt();
+    if (ch < 1 || ch > NUM_DIGITAL_OUT) {
       Serial.println("ERR: OUTFREQ <ch 1-4> <hz>");
       return;
     }
+    const String frequency = getArg(2);
+    char *end;
+    long hz = strtol(frequency.c_str(), &end, 10);
+    if (*end != '\0' || !validDpoFrequency(hz)) {
+      Serial.print("ERR: ");
+      Serial.println(DPO_FREQ_ERROR);
+      return;
+    }
     config.outFreqHz[ch - 1] = hz;
+    outFreqFallbackMask &= ~(1U << (ch - 1));
     saveConfig();
     outputFreq[ch - 1] = hz;
     applyOutputs(outputsInSafeState);
@@ -2253,9 +2514,11 @@ static void handleSerial() {
     outputDuty[ch - 1] = static_cast<uint8_t>((pct * 255 + 50) / 100);
     // Set this channel's override bit (enable serial control)
     config.dutyOverrideMask |= (1 << (ch - 1));
-    outputsInSafeState = false;
-    lastCanRxMs = millis();
-    applyOutputs(false);
+    if (!isHaltechIo16Mode(config.canMode)) {
+      outputsInSafeState = false;
+      lastCanRxMs = millis();
+    }
+    applyOutputs(outputsInSafeState);
     Serial.print("OK: OUT"); Serial.print(ch);
     Serial.print(" = "); Serial.print(pct); Serial.println("%");
     Serial.print("INFO: Serial override enabled for channel "); Serial.println(ch);
@@ -2397,6 +2660,7 @@ void setup() {
   analogReadResolution(ADC_RESOLUTION);
 
   loadConfig();
+  loadKeypadSettings();
   initAuxSwitchOutputs();
   applyAuxSwitchStates();
   initOutputSenseAdc();
@@ -2455,6 +2719,7 @@ void setup() {
   }
 
   applyOutputs(true);
+  io16ResetTxSchedule(io16Schedule, micros());
   outputsInSafeState = true;
 
   // Welcome banner is deferred to loop() so it is sent after USB CDC
@@ -2486,13 +2751,19 @@ void loop() {
     Serial.print  (canModeName(config.canMode));
     Serial.println(")");
     Serial.println("============================================");
+    if (outFreqFallbackMask) {
+      Serial.print("[PWM] Saved frequency outside 1-20000 Hz; using 300 Hz for DPO mask 0x");
+      Serial.println(outFreqFallbackMask, HEX);
+    }
     Serial.println("Type HELP for available commands.");
     Serial.println();
   }
 
   adcService();
+  outputSenseService();
 
-  handleSerial();
+  serviceTelemetryOutput();
+  if (!telemetryOutputPending()) handleSerial();
   processCan();
   // Refresh now after processCan() so that time-delta checks below (safe-state
   // timeout, TX rate, LED, monitor) are never older than lastCanRxMs.  If the
@@ -2523,7 +2794,10 @@ void loop() {
 
   // CAN watchdog: put non-overridden channels into safe state on timeout
   // Serial-overridden channels remain under app control
-  if (!outputsInSafeState && (now - lastCanRxMs > config.rxTimeoutMs)) {
+  bool io16Mode = isHaltechIo16Mode(config.canMode);
+  uint32_t lastOutputRxMs = io16Mode ? lastIo16DpoRxMs : lastCanRxMs;
+  if (!outputsInSafeState && (now - lastOutputRxMs > config.rxTimeoutMs)) {
+    io16CommandedMask = 0;
     applyOutputs(true);  // applyOutputs respects config.dutyOverrideMask
     outputsInSafeState = true;
   }
@@ -2547,8 +2821,15 @@ void loop() {
     }
   }
 
+  if (io16Mode) {
+    uint8_t groups = io16DueTxGroups(io16Schedule, micros());
+    if (groups != 0U) sendIo16TxFrames(groups);
+  }
+  bool keypadMode = isKeypadMode(config.canMode);
+  if (keypadMode) serviceKeypad(now);
+
   // Handle telemetry subscription (JSON or text monitor)
-  if (telemetrySub.enabled && (now - telemetrySub.lastSendMs >= telemetrySub.intervalMs)) {
+  if (telemetrySub.enabled && !telemetryOutputPending() && (now - telemetrySub.lastSendMs >= telemetrySub.intervalMs)) {
     telemetrySub.lastSendMs = now;
     
     if (telemetrySub.format == TELEMETRY_FORMAT_JSON) {
@@ -2576,14 +2857,14 @@ void loop() {
   }
   
   // Legacy text MONITOR command compatibility
-  if (monitorEnabled && (now - lastMonitorMs >= monitorIntervalMs)) {
+  if (monitorEnabled && !telemetryOutputPending() && (now - lastMonitorMs >= monitorIntervalMs)) {
     lastMonitorMs = now;
     if (!telemetrySub.enabled) {  // Don't double-send if JSON subscription is active
       printStatusOnce();
     }
   }
 
-  if (config.txRateHz > 0) {
+  if (!io16Mode && !keypadMode && config.txRateHz > 0) {
     uint32_t intervalMs = 1000UL / config.txRateHz;
     if (now - lastTxMs >= intervalMs) {
       lastTxMs = now;

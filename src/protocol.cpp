@@ -1,5 +1,7 @@
 #include "protocol.h"
 #include "can_modes.h"
+#include "dpo_frequency.h"
+#include "keypad.h"
 
 // External config structure (defined in main.cpp)
 extern struct Config {
@@ -23,15 +25,23 @@ extern struct Config {
   uint16_t crc;
 } config;
 
+extern uint8_t outFreqFallbackMask;
+
 // External functions from main.cpp
 extern void saveConfig();
 extern void applyOutputs(bool useSafeState);
 extern void applyInputPullups();
-extern bool setCanBitrate(uint16_t kbps);
+extern bool setConfiguredCanBitrate(uint16_t kbps);
 extern uint8_t getDiDebounceMs();
 extern void setDiDebounceMs(uint8_t ms);
 extern void setAnalogPullupChannelBit(uint8_t ch, bool enabled);
 extern void applyOverrideDefaultsForMode(Config &cfg);
+extern const uint8_t KEYPAD_KEY_COUNT;
+extern const uint8_t KEYPAD_DPO_COUNT;
+extern KeypadSettings keypadSettings;
+extern void setKeypadSettings(const KeypadSettings &settings);
+extern bool keypadOwnsOutput(uint8_t channel);
+extern uint8_t keypadDuty(uint8_t channel, uint8_t fallback);
 
 // Send JSON hello message on connect
 void sendJsonHello(uint8_t fwVersion, uint8_t canMode) {
@@ -52,6 +62,9 @@ void sendJsonHello(uint8_t fwVersion, uint8_t canMode) {
   capabilities.add("config");
   capabilities.add("outputVoltage");
   capabilities.add("analogPullup");
+  capabilities.add("keypad");
+  capabilities.add("haltechKeypadB");
+  capabilities.add("haltechKeypad3x5A");
   
   doc["analogChannels"] = 8;
   doc["digitalIn"] = 4;
@@ -88,6 +101,29 @@ void sendJsonError(const char* msg) {
 }
 
 // Send JSON telemetry frame
+static char telemetryOutput[2048];
+static size_t telemetryOutputLength = 0;
+static size_t telemetryOutputOffset = 0;
+
+bool telemetryOutputPending() {
+  return telemetryOutputOffset < telemetryOutputLength;
+}
+
+void serviceTelemetryOutput() {
+  if (!telemetryOutputPending()) return;
+  if (!Serial) {
+    telemetryOutputOffset = telemetryOutputLength;
+    return;
+  }
+  int available = Serial.availableForWrite();
+  if (available <= 0) return;
+  size_t count = telemetryOutputLength - telemetryOutputOffset;
+  if (count > static_cast<size_t>(available)) count = static_cast<size_t>(available);
+  if (count > 64U) count = 64U;
+  telemetryOutputOffset += Serial.write(
+      reinterpret_cast<const uint8_t *>(telemetryOutput + telemetryOutputOffset), count);
+}
+
 void sendJsonTelemetry(const DeviceState& state) {
   StaticJsonDocument<JSON_TELEMETRY_DOC_SIZE> doc;
   
@@ -147,6 +183,8 @@ void sendJsonTelemetry(const DeviceState& state) {
       bool safeOn = (state.safeMask & (1 << i)) != 0;
       appliedDuty = safeOn ? 255 : 0;
     }
+    appliedDuty = keypadDuty(i, appliedDuty);
+    if (keypadOwnsOutput(i)) out["keypadSinking"] = appliedDuty != 0U;
     float dutyPct = (static_cast<float>(appliedDuty) / 255.0f) * 100.0f;
     out["duty"] = serialized(String(dutyPct, 1));
     
@@ -186,15 +224,27 @@ void sendJsonTelemetry(const DeviceState& state) {
   can["txCount"] = state.canTxCount;
   can["txFail"] = state.canTxFail;
   can["mode"] = state.canMode;
+  can["speed"] = state.canSpeedKbps;
   can["lastRxMs"] = state.lastCanRxMs;
   can["rxTimeout"] = state.rxTimeoutMs;
   can["dutyOverrideMask"] = state.dutyOverrideMask;
   can["freqOverrideMask"] = state.freqOverrideMask;
   can["safeOverrideMask"] = state.safeOverrideMask;
   can["activeOverrideMask"] = state.activeOverrideMask;
+  if (state.canMode == CAN_MODE_BLINK_KEYPAD) can["blinkNodeId"] = keypadSettings.blinkNodeId;
   
-  serializeJson(doc, Serial);
-  Serial.println();
+  if (!isHaltechIo16Mode(state.canMode) && !isKeypadMode(state.canMode)) {
+    serializeJson(doc, Serial);
+    Serial.println();
+    return;
+  }
+  if (doc.overflowed() || measureJson(doc) + 1U > sizeof(telemetryOutput)) {
+    sendJsonError("Telemetry exceeds buffer");
+    return;
+  }
+  telemetryOutputOffset = 0;
+  telemetryOutputLength = serializeJson(doc, telemetryOutput, sizeof(telemetryOutput));
+  telemetryOutput[telemetryOutputLength++] = '\n';
 }
 
 // Send JSON config
@@ -218,11 +268,20 @@ void sendJsonConfig(const DeviceState& state) {
   doc["safeOverrideMask"] = state.safeOverrideMask;
   doc["activeOverrideMask"] = state.activeOverrideMask;
   
-  // Output frequencies (per pair)
+  // Report the stored setting here; telemetry reports the live CAN/lock result.
   JsonArray outFreqs = doc.createNestedArray("outFreq");
   for (uint8_t i = 0; i < state.numDigitalOut; i++) {
-    outFreqs.add(state.outputFreq[i]);
+    outFreqs.add(config.outFreqHz[i]);
   }
+  if (outFreqFallbackMask) doc["outFreqFallbackMask"] = outFreqFallbackMask;
+
+  JsonObject keypad = doc["keypad"].to<JsonObject>();
+  keypad["style"] = keypadSettings.style;
+  keypad["triggerHighMask"] = keypadSettings.triggerHighMask;
+  keypad["haltechProfile"] = keypadSettings.haltechProfile;
+  keypad["blinkNodeId"] = keypadSettings.blinkNodeId;
+  JsonArray routes = keypad["routes"].to<JsonArray>();
+  for (uint8_t i = 0; i < KEYPAD_DPO_COUNT; i++) routes.add(keypadSettings.routes[i]);
   
   serializeJson(doc, Serial);
   Serial.println();
@@ -306,18 +365,19 @@ JsonCmdResult handleJsonCommand(const String& jsonLine,
   
   // Set output frequency
   if (strcmp(cmd, "setOutputFreq") == 0) {
-    uint8_t ch = doc["ch"] | 0;
-    uint16_t freq = doc["freq"] | 0;
+    int ch = doc["ch"] | 0;
+    long freq = doc["freq"] | 0L;
     
     if (ch < 1 || ch > 4) {
       return {false, "Channel must be 1-4"};
     }
-    if (freq == 0) {
-      return {false, "Frequency must be > 0"};
+    if (!doc["freq"].is<long>() || !validDpoFrequency(freq)) {
+      return {false, DPO_FREQ_ERROR};
     }
     
     config.outFreqHz[ch - 1] = freq;
     outputFreq[ch - 1] = freq;
+    outFreqFallbackMask &= ~(1U << (ch - 1));
     // Does NOT touch freqOverrideMask - locking is a separate, explicit setOverride action.
     configChanged = true;
     outputsChanged = true;
@@ -422,19 +482,67 @@ JsonCmdResult handleJsonCommand(const String& jsonLine,
     return {true, "getStatus"};  // Special marker
   }
   
+  if (strcmp(cmd, "setKeypadConfig") == 0) {
+    if (!isKeypadMode(config.canMode)) return {false, "Select a keypad CAN mode first"};
+    if (doc.containsKey("blinkBrightness") || doc.containsKey("blinkStartupBrightness")) {
+      return {false, "DTM2 does not support keypad indicator brightness"};
+    }
+    JsonVariantConst style = doc["style"];
+    JsonArrayConst routes = doc["routes"].as<JsonArrayConst>();
+    if (!style.is<int>() || style.as<int>() < 0 || style.as<int>() > BLINK_MOTORSPORT) {
+      return {false, "Keypad style must be 0 (CANopen) or 1 (Motorsport)"};
+    }
+    if (routes.size() != KEYPAD_DPO_COUNT) return {false, "Provide one keypad route per physical output"};
+    KeypadSettings settings = keypadSettings;
+    bool blink = config.canMode == CAN_MODE_BLINK_KEYPAD;
+    if (blink) settings.style = style.as<uint8_t>();
+    int nodeId = settings.blinkNodeId;
+    if (doc.containsKey("blinkNodeId")) {
+      if (!blink) return {false, "Node ID can only be set in Blink keypad mode"};
+      if (!doc["blinkNodeId"].is<int>()) return {false, "Blink node ID must be a whole number"};
+      nodeId = doc["blinkNodeId"].as<int>();
+    }
+    if (!validBlinkNodeId(nodeId, settings.style)) {
+      return {false, settings.style == BLINK_MOTORSPORT ? "Blink CANLite node ID must be 0-31"
+                                                       : "Blink CANopen node ID must be 1-127"};
+    }
+    settings.blinkNodeId = static_cast<uint8_t>(nodeId);
+    if (doc.containsKey("haltechProfile")) {
+      JsonVariantConst profile = doc["haltechProfile"];
+      if (!profile.is<int>() || !validHaltechKeypadProfile(profile.as<int>())) {
+        return {false, "Haltech keypad profile must be 0-3"};
+      }
+      settings.haltechProfile = profile.as<uint8_t>();
+    }
+    if (doc.containsKey("triggerHighMask")) {
+      JsonVariantConst mask = doc["triggerHighMask"];
+      if (!mask.is<int>() || !validKeypadTriggerMask(mask.as<int>(), KEYPAD_DPO_COUNT)) {
+        return {false, "Keypad trigger mask is outside the physical output range"};
+      }
+      settings.triggerHighMask = mask.as<uint8_t>();
+    }
+    for (uint8_t i = 0; i < KEYPAD_DPO_COUNT; i++) {
+      if (!routes[i].is<int>() || !validKeypadRoute(routes[i].as<int>(), KEYPAD_KEY_COUNT)) {
+        return {false, "Keypad route is outside the physical button range"};
+      }
+      settings.routes[i] = routes[i].as<int8_t>();
+    }
+    setKeypadSettings(settings);
+    return {true, ""};
+  }
+
   // Set CAN configuration
   if (strcmp(cmd, "setCanConfig") == 0) {
     bool changed = false;
     
     if (doc.containsKey("canSpeed")) {
-      uint16_t speed = doc["canSpeed"];
-      if (speed != 125 && speed != 250 && speed != 500 && speed != 1000) {
+      JsonVariantConst value = doc["canSpeed"];
+      uint16_t speed = value.as<uint16_t>();
+      if (!value.is<uint16_t>() || (speed != 125 && speed != 250 && speed != 500 && speed != 1000)) {
         return {false, "CAN speed must be 125, 250, 500, or 1000"};
       }
-      if (setCanBitrate(speed)) {
-        config.canSpeedKbps = speed;
-        changed = true;
-      }
+      changed = speed != config.canSpeedKbps;
+      if (!setConfiguredCanBitrate(speed)) return {false, "Could not apply CAN bitrate"};
     }
     
     if (doc.containsKey("txBaseId")) {
@@ -478,10 +586,13 @@ JsonCmdResult handleJsonCommand(const String& jsonLine,
       if (mode >= 16) {  // CAN_MODE_COUNT
         return {false, "CAN mode must be 0-15"};
       }
+      KeypadSettings settings = keypadSettings;
+      bool legacy = migrateLegacyHaltechMode(mode, settings);
       if (mode != config.canMode) {
         config.canMode = mode;
         applyOverrideDefaultsForMode(config);
       }
+      if (legacy) setKeypadSettings(settings);
       changed = true;
     }
     
@@ -540,6 +651,12 @@ JsonCmdResult handleJsonCommand(const String& jsonLine,
       return {false, "Requires 'mask' or 'ch'+'enabled' fields"};
     }
 
+    if (maskPtr == &config.freqOverrideMask) {
+      for (uint8_t i = 0; i < 4; ++i) {
+        if (config.freqOverrideMask & (1U << i)) outputFreq[i] = config.outFreqHz[i];
+      }
+      outputsChanged = true;
+    }
     configChanged = true;
     return {true, ""};
   }

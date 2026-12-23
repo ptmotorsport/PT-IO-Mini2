@@ -38,6 +38,22 @@ Rev 2 PCB will use the bare RA4M1 chip — see `PINOUT.md` for the new pinout.
 
 ## Version History
 
+### v0.1.1 (DTM2, December 2026)
+
+- Ported updated Haltech IO16 A/B rates and addressing to DTM2. DPO1–4 use
+  independent frequencies; only valid DPO commands refresh the output watchdog.
+- Added Haltech 2×4/3×5 keypad profiles and Blink Marine CANopen and Motorsport
+  keypad modes with local momentary and latching output routes. DTM2 maps eight
+  physical keys and does not drive a keypad LED strip.
+- Added PCLink CANopen discovery and Blink bitrate/node ID programming. The
+  app shows the applied settings and the last valid CAN or USB write to each
+  field wins.
+- DPO PWM settings now retain whole frequencies from 1 to 20,000 Hz, including
+  33 Hz. USB telemetry and DPO voltage sensing avoid blocking CAN scheduling.
+- Native IO16, keypad and PWM tests and mixed USB/CAN simulation passed.
+- Firmware version byte: `0x0B`. For keypad configuration, use the Windows app
+  v0.1.1 or later. Flash only on DTM2 hardware.
+
 ### v0.1.0 (October 2026)
 **Haltech IO12 Polarity Fixes + Per-Parameter Overrides**
 
