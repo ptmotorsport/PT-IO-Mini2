@@ -38,6 +38,24 @@ Rev 2 PCB will use the bare RA4M1 chip — see `PINOUT.md` for the new pinout.
 
 ## Version History
 
+### v0.1.3 (December 2026)
+
+- Added Haltech 2×4/3×5 keypad profiles for slots A and B and Blink Marine
+  CANopen and Motorsport keypad modes. Local momentary and latching DPO routes
+  support independent Low/High input triggers.
+- Added external NeoPixel indicators on the rear NEO pad, with local feedback
+  or ECU override. Pixel 1 remains the onboard status LED.
+- Added PCLink CANopen discovery and corrected Blink steady/flashing indicators.
+  Blink bitrate, node ID and indicator brightness can be set over CAN or USB;
+  the app shows the applied settings and the last valid write to each field wins.
+- DPO PWM settings now retain whole frequencies from 1 to 20,000 Hz, including
+  33 Hz. Fixed the DPO7/8 live frequency update and made frequency locks apply
+  to the shared output pair.
+- Native CAN, keypad, PWM and pixel tests passed, along with mixed USB/CAN
+  simulation. Keypad features were bench-tested before release.
+- Firmware version byte: `0x0D`. For keypad configuration, use the Windows app
+  v0.1.1 or later. Flash only on Mini2 hardware.
+
 ### v0.1.2 (December 2026)
 **Haltech IO16 A/B protocol timing and decoding**
 
