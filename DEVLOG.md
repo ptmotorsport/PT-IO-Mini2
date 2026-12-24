@@ -38,6 +38,12 @@ Rev 2 PCB will use the bare RA4M1 chip — see `PINOUT.md` for the new pinout.
 
 ## Version History
 
+### v0.1.2 (DTM2, December 2026)
+
+- Bumped the firmware version byte to `0x0C` to distinguish this build from
+  the existing DTM2 0.1.1 release. CAN behavior and saved settings are unchanged
+  from the previous build on this branch.
+
 ### v0.1.1 (DTM2, December 2026)
 
 - Ported updated Haltech IO16 A/B rates and addressing to DTM2. DPO1–4 use
