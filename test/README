@@ -9,3 +9,14 @@ in the development cycle.
 
 More information about PlatformIO Unit Testing:
 - https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
+
+From the repository root in PowerShell, run the CAN frame, timing and routing tests without hardware:
+
+	g++ -std=c++11 -Wall -Wextra -Werror -I test\io16\stubs -I src test\io16\test_io16.cpp src\can_modes.cpp -o "$env:TEMP\dtm2-io16-tests.exe"
+	& "$env:TEMP\dtm2-io16-tests.exe"
+
+	g++ -std=c++11 -Wall -Wextra -Werror -I test\io16\stubs -I src test\dpo\test_dpo.cpp src\can_modes.cpp -o "$env:TEMP\dtm2-dpo-tests.exe"
+	& "$env:TEMP\dtm2-dpo-tests.exe"
+
+	g++ -std=c++14 -Wall -Wextra -Werror -I test\io16\stubs -I src test\keypad\test_keypad.cpp src\keypad.cpp -o "$env:TEMP\dtm2-keypad-tests.exe"
+	& "$env:TEMP\dtm2-keypad-tests.exe"

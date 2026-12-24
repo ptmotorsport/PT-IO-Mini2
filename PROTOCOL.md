@@ -173,24 +173,29 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 
 **Request:**
 ```json
-{"cmd":"setOutputFreq", "ch":5, "freq":1000}
+{"cmd":"setOutputFreq", "ch":1, "freq":33}
 ```
 
 **Parameters:**
-- `ch`: Output channel (1-8)
-- `freq`: Frequency in Hz (>0)
+- `ch`: Output channel (1–4)
+- `freq`: Whole Hz (1–20,000). Invalid values, including zero, are rejected without changing the setting. Use duty for on/off.
 
 **Response:**
 ```json
 {"type":"response", "status":"ok"}
 ```
 
-**Note:** Outputs are paired (DPO1-2, DPO3-4, DPO5-6, DPO7-8). Both channels in a pair share the same frequency. Setting frequency for one channel updates both.
+**Note:** DPO1–4 have independent PWM timers and frequency locks.
 
 **Side effects:**
-- Saves to EEPROM
+- Saves the requested setting to EEPROM; all valid values, including 33 Hz, survive a restart
 - Applies frequency change immediately
-- May adjust GPT prescaler to maintain resolution
+- Does not enable the frequency lock; set `setOverride` with `param: "freq"` to keep the saved value instead of ECU frequency requests
+
+For CAN, nonzero requests use the same rated range. Values above 20,000 Hz
+are limited to 20,000 Hz. PT Default 1 and IO12 keep the frequency for a zero
+frequency/period field; IO16 and E888 retain their 300 Hz fallback for zero.
+IO12 converts its 10 µs period steps to whole Hz. CAN commands do not save Hz.
 
 ---
 
@@ -299,7 +304,7 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
   "activeMask": 255,
   "inputPullupMask": 0,
   "diDebounceMs": 20,
-  "outFreq": [300, 300, 300, 300, 300, 300, 300, 300]
+  "outFreq": [300, 300, 300, 300]
 }
 ```
 
@@ -307,14 +312,16 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 - `canSpeed`: CAN bus speed in kbps
 - `txBaseId`: CAN TX base ID (11-bit)
 - `rxBaseId`: CAN RX base ID (11-bit)
-- `txRate`: CAN TX frame rate in Hz
+- `txRate`: CAN TX cycle rate in Hz; IO16 and keypad modes use fixed protocol rates instead
 - `rxTimeout`: CAN RX timeout in ms (triggers safe state)
 - `canMode`: CAN mode ID (0-15)
 - `safeMask`: Bitmask of safe state levels (bit=1 → HIGH in safe mode)
 - `activeMask`: Bitmask of active polarity (bit=1 → active-HIGH)
 - `inputPullupMask`: Bitmask of input pullups (bit=1 → pullup enabled)
 - `diDebounceMs`: Digital input debounce time in ms (0-100)
-- `outFreq`: Array of 8 output frequencies (Hz), pairs share values
+- `outFreq`: Array of 4 saved output frequencies (Hz); use telemetry for live Hz
+- `outFreqFallbackMask`: Optional bitmask (bit 0 = DPO1). An affected saved frequency was outside 1–20,000 Hz at boot and the firmware used 300 Hz. Setting a valid Hz clears that output's bit.
+- `keypad`: Keypad settings object (`style` and `routes`); absent on older firmware
 
 ---
 
@@ -348,9 +355,18 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 - `canSpeed`: CAN speed in kbps (125, 250, 500, or 1000)
 - `txBaseId`: CAN TX base ID (0x000-0x7FF)
 - `rxBaseId`: CAN RX base ID (0x000-0x7FF)
-- `txRate`: TX frame rate in Hz (>0)
+- `txRate`: TX cycle rate in Hz (>0); ignored in IO16 and keypad modes
 - `rxTimeout`: RX timeout in ms (>=100)
 - `canMode`: CAN mode (0-15)
+
+**Haltech IO16 A/B (modes 4/5):** Use 1000 kbps. Packed AVI and SPI frames
+run at 100 Hz, multiplexed SPI1–4 and AVI1–4 at 20 Hz per channel, and status
+at 2 Hz. Output commands use fixed IDs `0x6A8`/`0x6A9` (A) or `0x6B0`/`0x6B1` (B).
+Only valid DPO1–4 control frames refresh the device-wide watchdog. After a
+timeout or slot change, outputs without a fresh command remain at their
+configured safe duty. DPO1–4 retain independent frequencies. Packed AVI5–8
+are the measured voltages on DI1–4, not extra physical pins. DPO voltage sense
+is separate from IO16 and remains available over USB.
 
 **Response:**
 ```json
@@ -362,6 +378,79 @@ When the device detects a serial connection (USB CDC enumeration), it automatica
 **Errors:**
 - Invalid CAN speed → `{"type":"error", "msg":"CAN speed must be 125, 250, 500, or 1000"}`
 - Invalid CAN ID → `{"type":"error", "msg":"CAN ID must be 0x000-0x7FF"}`
+
+---
+
+### Set Keypad Configuration
+
+Select CAN mode 9 (Haltech CAN Keypad) or 10 (Blink Marine) before sending:
+
+```json
+{"cmd":"setKeypadConfig","style":0,"haltechProfile":0,"routes":[1,-2,0,0],"triggerHighMask":2}
+```
+
+`style` is `0` for CANopen or `1` for Motorsport (CANLite) and affects only mode 10.
+Optional `blinkNodeId` is a decimal integer accepted only in mode 10. Use 1–127
+for CANopen or 0–31 for CANLite. Omission keeps the saved node; a style change
+must leave a valid node or provide a new one. `getConfig.keypad` reports it on
+supporting firmware. Older keypad EEPROM records keep their other settings
+and use node 21 (`0x15`) if they did not have a node ID. Changing node or style
+via USB resets Blink's CAN state, not the saved assignments.
+
+The last valid USB or CAN write applied to each setting wins. Omission of
+`blinkNodeId` preserves the current node even when another keypad setting is
+written. Telemetry reports `can.speed` (kbit/s) and, in mode 10,
+`can.blinkNodeId` for live readback. DTM2 does not accept or report Blink
+indicator brightness over USB.
+
+Blink uses `0x180 + node` for CANopen buttons and `0x700 + node` for boot-up and
+heartbeat. CANLite adds `0x1A0 + node` and `0x1C0 + node` for the other buttons.
+The receiver must send NMT Start on ID `0x000` with `01 <node>` or `01 00` for
+broadcast. Neither keypad mode uses the generic TX/RX base IDs or TX rate.
+
+Blink SDO programming uses standard 8-byte frames on `0x600 + node` in
+pre-operational and operational states. `40` reads (reply `4F` for one byte),
+`2F` writes a single byte at offset 4 (reply `60`), and the index is little
+endian with subindex at offset 3. Unused request bytes must be zero. Replies
+use `0x580 + node` except as noted below.
+
+- `0x1018:01` (CANopen discovery only) returns `43 18 10 01 E2 03 00 00`.
+- `0x2010:00`: bitrate codes `00` = 1000, `02` = 500, `03` = 250, `04` = 125
+  kbit/s. Other codes are rejected. A valid change waits for the reply at the
+  old bitrate before restarting CAN and saving. Send NMT Start at the new rate.
+- `0x2013:00`: node ID, 1–127 in CANopen or 0–31 in CANLite. The write ACK is
+  on `0x580 + new node`; the new address is saved without changing the NMT state.
+
+DTM2 returns an SDO abort for keypad brightness (`0x2003`); there is no keypad
+strip. The status LED and local output assignments are unaffected. Other
+CANopen configuration objects are unsupported.
+
+Optional `haltechProfile` affects only mode 9: `0` (3×5 A), `1` (3×5 B), `2` (2×4 A),
+or `3` (2×4 B). Omitting it preserves the saved selection. `getConfig.keypad`
+reports it when supported. Legacy modes 11 and 12 migrate to profiles `1` and `2`.
+`routes` has one integer per physical DPO: `0` means unassigned, `+N` follows button N,
+and `-N` toggles its output on each press. DI1–4 are buttons 1–4; AV1–4 are buttons
+5–8. The shared AV5–8 readings do not add buttons.
+The firmware validates all routes before saving, returns a normal acknowledgement,
+and includes the settings in `getConfig`. Settings persist; latched states do not.
+
+Optional `triggerHighMask` has one bit per DPO (bit 0 = DPO1): `0` triggers on
+input low and `1` on input high. The example uses low for DPO1 and high for DPO2.
+Omitting the mask preserves it. Older EEPROM keypad settings retain their routes
+and migrate to input low. A routed DPO always sinks on activation; the mask does
+not affect CAN key states or change the DPO's stored output polarity. Telemetry
+includes `keypadSinking` for assigned outputs in keypad modes.
+
+Haltech sends `[1] 05` at startup and every 150 ms: `0x70C` for 3×5 A, `0x70D`
+for 3×5 B, `0x70A` for 2×4 A, or `0x70B` for 2×4 B. All four passed initial
+NSP recognition. Button IDs are `0x18C`, `0x18D`, `0x18A`,
+and `0x18B` respectively, all DLC 3. Keys 9–15 stay released on DTM2 because
+it has eight physical inputs.
+
+Lamp writes use `0x600 + node` with replies on `0x580 + node` for the selected
+slot. B uses the corresponding A-slot payload format pending bench verification.
+3×5 A rejects zero indicator brightness as observed in the trace. DTM2 does
+not use lamp or brightness commands to drive a strip or any DPO.
 
 ---
 
